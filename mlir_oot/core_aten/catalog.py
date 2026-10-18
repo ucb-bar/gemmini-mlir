@@ -41,6 +41,9 @@ def _stream_digest(kernel) -> str:
     h.update(json.dumps([(a.name, a.dtype, list(a.shape), a.role) for a in kernel.stream.args]).encode())
     for name, data in sorted(kernel.stream.consts.items()):
         h.update(name.encode() + data.tobytes())
+    from dataclasses import asdict
+    h.update(json.dumps(_jsonable([asdict(r) for r in kernel.stream.readouts]),sort_keys=True).encode())
+    h.update(repr(kernel.stream.packs).encode())
     for ins in kernel.stream.ins:
         r = encode(ins)
         h.update(repr((r.key, r.values)).encode())
@@ -76,13 +79,15 @@ def build(source: str) -> tuple[ModuleOp, dict, list]:
                                    args=[dict(name=a.name, dtype=a.dtype, shape=list(a.shape), role=a.role)
                                          for a in m.kernel.args],
                                    instructions=report["instructions"], fences=report["fences"],
-                                   counts=m.kernel.stream.counts(), meta=_jsonable(m.kernel.meta))
+                                   counts=m.kernel.stream.counts(), meta=_jsonable(m.kernel.meta),
+                                   requantization=_readout_contracts(m.kernel.stream))
         argmap = {name: _source(v, ordinals, func_args) for name, v in m.operands}
         out_name, out_val = m.result
         provs = [getattr(o.attributes.get("prov.aten"), "data", "") for o in m.consumed if o is not None]
         provs = [p for p in provs if p and not p.startswith("quantized_decomposed.")]
         bindings.append(dict(
             op=m.op, aten=provs[0] if provs else "", symbol=symbol, root_ordinal=ordinals[m.root],
+            source_operation_ordinal=ordinals[m.consumed[0]],
             replaced_ordinals=sorted({ordinals[o] for o in m.consumed if o is not None}),
             operands=argmap, result={out_name: _source(out_val, ordinals, func_args)},
             result_type=str(out_val.type), operand_types={n: str(v.type) for n, v in m.operands},
@@ -93,19 +98,30 @@ def build(source: str) -> tuple[ModuleOp, dict, list]:
                     abi=dict(argument_order="kernels[].args", pointee_layout="dense_row_major",
                              scratch="caller-allocated, uninitialized, private to the call",
                              aliasing="none", completion="kernel fences before returning",
-                             quantization="per-tensor symmetric int8, zero point 0; int32 bias in accumulator units"),
+                             quantization="int8/uint8 storage, exact integer device math, full-i32 readout; one exact rational host RNE, then zero point and declared clamp"),
                     kernels=list(kernels.values()), bindings=bindings, declines=declines,
                     matched=len(bindings), unique_kernels=len(kernels))
     return device, manifest, matches
 
 
+def _readout_contracts(stream):
+    from dataclasses import asdict
+    return _jsonable([dict(asdict(r),rounding='half_to_even',execution='host',device_readout='full_i32') for r in stream.readouts])
+
+
 def _jsonable(obj):
+    import numpy as np
+    if isinstance(obj,np.ndarray): return _jsonable(obj.tolist())
+    if isinstance(obj,np.integer): return int(obj)
     if isinstance(obj, dict):
         return {str(k): _jsonable(v) for k, v in obj.items()}
     if isinstance(obj, (list, tuple)):
         return [_jsonable(v) for v in obj]
     if isinstance(obj, (int, float, str, bool)) or obj is None:
         return obj
+    from fractions import Fraction
+    if isinstance(obj, Fraction):
+        return dict(numerator=str(obj.numerator), denominator=str(obj.denominator))
     try:
         return float(obj)
     except (TypeError, ValueError):

@@ -114,6 +114,7 @@ class _Emitter:
     def __init__(self, stream: Stream, symbol: str):
         self.stream = stream
         self.symbol = symbol
+        self.ptr_type = PTR
         runtime = [a for a in stream.args if a.role != "const"]
         self.fb = FnBuilder([PTR] * len(runtime))
         self.base = {}
@@ -148,13 +149,13 @@ class _Emitter:
 
     def leaf(self, rec: Rec, terms):
         if rec.key == ("fence",):
-            self.fb.add(llvm.InlineAsmOp("fence", "", [], [], has_side_effects=True))
+            self.fb.add(llvm.InlineAsmOp("fence", "~{memory}", [], [], has_side_effects=True))
             return
         funct, arg = rec.key
         rs1 = self._value(rec.values[0], [(iv, s[0]) for iv, s in terms],
                           self.base[arg] if arg is not None else None)
         rs2 = self._value(rec.values[1], [(iv, s[1]) for iv, s in terms])
-        self.fb.add(llvm.InlineAsmOp(isa.asm_string(funct), "r,r", [rs1, rs2], [], has_side_effects=True))
+        self.fb.add(llvm.InlineAsmOp(isa.asm_string(funct), "r,r,~{memory}", [rs1, rs2], [], has_side_effects=True))
 
     def nodes(self, nodes, terms):
         """``terms``: [(iv, [step per flat value of ``nodes``])]."""
@@ -171,7 +172,22 @@ class _Emitter:
             pos += width
 
     def module(self, tree) -> ModuleOp:
-        self.nodes(tree, [])
+        if self.stream.packs:
+            from .host_readout import emit_packs
+            emit_packs(self)
+        if self.stream.readouts:
+            from .host_readout import emit
+            groups={}
+            for r in self.stream.readouts:
+                groups.setdefault(len(self.stream.ins) if r.after is None else r.after,[]).append(r)
+            start=0
+            for boundary,readouts in sorted(groups.items()):
+                self.nodes(reroll([encode(i) for i in self.stream.ins[start:boundary]]),[])
+                emit(self,readouts)
+                start=boundary
+            self.nodes(reroll([encode(i) for i in self.stream.ins[start:]]),[])
+        else:
+            self.nodes(tree,[])
         fn = llvm.FuncOp(self.symbol, llvm.LLVMFunctionType([PTR] * len(self.fb.entry.args)),
                          linkage=llvm.LinkageAttr("external"), body=self.fb.finish())
         module = ModuleOp([*self.globals, fn])
