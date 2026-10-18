@@ -30,7 +30,7 @@ from xdsl.ir import BlockArgument
 
 from ..frontend.parse import parse_module
 from .emit import build_module, compile_to_object, encode
-from .lint import lint
+from .lint import HazardError, lint
 from .match import match_all
 
 SCHEMA = "gemmini_core_aten_catalog_v1"
@@ -38,6 +38,16 @@ SCHEMA = "gemmini_core_aten_catalog_v1"
 
 def _stream_digest(kernel) -> str:
     h = hashlib.sha256()
+    if kernel.stream.bitwise:
+        h.update(b'bitwise')
+    if kernel.meta.get('integer_producer') or kernel.meta.get('integer_readout'):
+        # A source-retained readout contract belongs to its schedule proof.
+        # Equal commands with different exact factors must not share metadata.
+        h.update(json.dumps(kernel.meta,sort_keys=True).encode())
+    if 'limb_plan' in kernel.meta:
+        # A symbol's metadata authenticates one representation plan. Identical
+        # instructions with different host weights need distinct records.
+        h.update(json.dumps(kernel.meta['limb_plan'], sort_keys=True).encode())
     h.update(json.dumps([(a.name, a.dtype, list(a.shape), a.role) for a in kernel.stream.args]).encode())
     for name, data in sorted(kernel.stream.consts.items()):
         h.update(name.encode() + data.tobytes())
@@ -58,6 +68,7 @@ def _source(value, ordinals, func_args):
 
 
 def build(source: str) -> tuple[ModuleOp, dict, list]:
+    from .storage import itemsize
     module = parse_module(source)
     ordinals = {op: i for i, op in enumerate(module.walk())}
     funcs = [op for op in module.walk() if op.name == "func.func"]
@@ -66,8 +77,15 @@ def build(source: str) -> tuple[ModuleOp, dict, list]:
     kernels: dict[str, dict] = {}
     device = ModuleOp([])
     bindings = []
+    accepted = []
     for m in matches:
-        report = lint(m.kernel.stream)
+        try:
+            report = lint(m.kernel.stream)
+        except HazardError as exc:
+            declines.append(dict(ordinal=ordinals[m.root], op=m.root.name,
+                                 reason='unsafe device schedule: ' + str(exc), aten=m.op))
+            continue
+        accepted.append(m)
         digest = _stream_digest(m.kernel)
         symbol = "gemmini_ca_" + digest[:16]
         if symbol not in kernels:
@@ -76,7 +94,8 @@ def build(source: str) -> tuple[ModuleOp, dict, list]:
                 op.detach()
                 device.body.blocks[0].add_op(op)
             kernels[symbol] = dict(symbol=symbol, op=m.op, stream_sha256=digest,
-                                   args=[dict(name=a.name, dtype=a.dtype, shape=list(a.shape), role=a.role)
+                                   args=[dict(name=a.name, dtype=a.dtype, shape=list(a.shape), role=a.role,
+                                              **(dict(element_bytes=itemsize(a.dtype)) if m.kernel.stream.bitwise else {}))
                                          for a in m.kernel.args],
                                    instructions=report["instructions"], fences=report["fences"],
                                    counts=m.kernel.stream.counts(), meta=_jsonable(m.kernel.meta),
@@ -87,7 +106,7 @@ def build(source: str) -> tuple[ModuleOp, dict, list]:
         provs = [p for p in provs if p and not p.startswith("quantized_decomposed.")]
         bindings.append(dict(
             op=m.op, aten=provs[0] if provs else "", symbol=symbol, root_ordinal=ordinals[m.root],
-            source_operation_ordinal=ordinals[m.consumed[0]],
+            source_operation_ordinal=ordinals[m.root] if 'limb_plan' in m.numeric else ordinals[m.consumed[0]],
             replaced_ordinals=sorted({ordinals[o] for o in m.consumed if o is not None}),
             operands=argmap, result={out_name: _source(out_val, ordinals, func_args)},
             result_type=str(out_val.type), operand_types={n: str(v.type) for n, v in m.operands},
@@ -98,10 +117,10 @@ def build(source: str) -> tuple[ModuleOp, dict, list]:
                     abi=dict(argument_order="kernels[].args", pointee_layout="dense_row_major",
                              scratch="caller-allocated, uninitialized, private to the call",
                              aliasing="none", completion="kernel fences before returning",
-                             quantization="int8/uint8 storage, exact integer device math, full-i32 readout; one exact rational host RNE, then zero point and declared clamp"),
+                             quantization="per-binding numeric contract: F1 opaque bytes without quantization; F2/F4 full-i32 components and retained exact host recombination; F3 exact rational host RNE, zero point and declared clamp"),
                     kernels=list(kernels.values()), bindings=bindings, declines=declines,
                     matched=len(bindings), unique_kernels=len(kernels))
-    return device, manifest, matches
+    return device, manifest, accepted
 
 
 def _readout_contracts(stream):
@@ -135,16 +154,19 @@ def compile_catalog(source_path: Path, workdir: Path, *, llvm_bin: Path | None =
     if manifest["kernels"]:
         receipt = compile_to_object(device, workdir, llvm_bin=llvm_bin, stem="core_aten")
         manifest["compilation"] = receipt
+        manifest['status'] = 'compiled'
+    else:
+        manifest.update(status='declined', reason='no exact device kernel produced')
     (workdir / "core_aten_catalog.json").write_text(json.dumps(manifest, indent=2) + "\n")
     return manifest
 
 
 def merlin_builder(llvm_bin: Path):
-    """Build function with Merlin's ``catalog_builder`` signature: (prepared, workdir) -> (manifest, object)."""
+    """Return (manifest, object); an empty catalog returns (refusal manifest, None)."""
 
     def build_fn(prepared: Path, workdir: Path):
-        compile_catalog(Path(prepared), Path(workdir), llvm_bin=Path(llvm_bin))
-        return Path(workdir) / "core_aten_catalog.json", Path(workdir) / "core_aten.o"
+        manifest = compile_catalog(Path(prepared), Path(workdir), llvm_bin=Path(llvm_bin))
+        return Path(workdir) / "core_aten_catalog.json", (Path(workdir) / "core_aten.o" if manifest['kernels'] else None)
 
     return build_fn
 

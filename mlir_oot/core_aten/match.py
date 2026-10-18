@@ -121,8 +121,28 @@ class QIn:
     unsigned: bool = False
 
 
+def exact_widening_source(p):
+    """A closed, elementwise widening carrier changes no rational code value."""
+    if p is not None and p.name == 'linalg.generic' and len(p.operands) == 2 and len(p.results) == 1:
+        body = list(p.regions[0].blocks[0].ops)
+        block = p.regions[0].blocks[0]
+        if (len(body) == 2 and body[0].name == 'arith.extf' and body[1].name == 'linalg.yield'
+                and list(body[0].operands) == [block.args[0]]
+                and list(body[1].operands) == [body[0].results[0]]
+                and shape(p.operands[0]) == shape(p.results[0])
+                and all(identity_map(m) for m in generic_maps(p))
+                and all(i == 'parallel' for i in iterators(p))):
+            from .linmap import exact_float_widening
+            if exact_float_widening(str(body[0].operands[0].type), str(body[0].results[0].type)):
+                return p.operands[0]
+    return None
+
+
 def dequant(v: SSAValue) -> QIn | None:
     p = producer(v)
+    widened = exact_widening_source(p)
+    if widened is not None:
+        return dequant(widened)
     if p is None or name_of(p) != "quant_ext.dequantize_per_tensor":
         return None
     from .quant_schema import attributes
@@ -276,7 +296,13 @@ def analyse_body(block: Block, n_in: int, consts: dict[int, float]) -> Body | No
             if c is None:
                 return None
             env[op.results[0]] = Fraction(c)
-        elif nm in ("arith.sitofp", "arith.uitofp", "arith.extf"):
+        elif nm == 'arith.extf':
+            from .linmap import exact_float_widening
+            if (not isinstance(vals[0], (Lin, float, Fraction))
+                    or not exact_float_widening(str(op.operands[0].type), str(op.results[0].type))):
+                return None
+            env[op.results[0]] = vals[0]
+        elif nm in ("arith.sitofp", "arith.uitofp"):
             if not isinstance(vals[0], (float, Fraction)):
                 return None
             env[op.results[0]] = vals[0]
@@ -494,7 +520,7 @@ def match_elementwise(op: Operation) -> Match | None:
             return Match("aten.clone.default", op, [op], [("x", src)], ("y", op.results[0]), ops.clone(oshape))
         return None
     # --- quantized sandwich -----------------------------------------------------------------
-    if any(data.get(i) is None for i in used) or etype(op.results[0]) != "f32":
+    if any(data.get(i) is None for i in used) or etype(op.results[0]) not in ('f16', 'bf16', 'f32', 'f64'):
         return None
     qout = quant_sink(op.results[0])
     if qout is None:
@@ -548,7 +574,7 @@ def match_elementwise(op: Operation) -> Match | None:
 # Epilogue chains after a contraction or reduction: reshapes and affine generics, then Q
 # ---------------------------------------------------------------------------------------------
 
-RESHAPES = ("tensor.collapse_shape", "tensor.expand_shape")
+RESHAPES = ("tensor.collapse_shape", "tensor.expand_shape", "tensor.reshape")
 
 
 @dataclass
@@ -594,11 +620,17 @@ def follow_chain(v: SSAValue) -> Chain:
         if u is None:
             raise Decline("contraction result has several users")
         if u.name in RESHAPES:
+            from .views import reindex_shape
+            reindex_shape(u)
             ch.ops.append(u)
             ch.final = u.results[0]
             continue
         if name_of(u) == "quant_ext.quantize_per_tensor":
             return ch
+        if exact_widening_source(u) is ch.final:
+            ch.ops.append(u)
+            ch.final = u.results[0]
+            continue
         if u.name == "linalg.transpose" and ch.perm is None:
             ch.perm = [int(p) for p in u.properties["permutation"].iter_values()]
             ch.ops.append(u)
@@ -783,6 +815,8 @@ def _through_reshapes(v: SSAValue) -> SSAValue:
         p = producer(v)
         if p is None or p.name not in RESHAPES:
             return v
+        from .views import reindex_shape
+        reindex_shape(p)
         v = p.operands[0]
 
 
@@ -1000,6 +1034,9 @@ def _unpad(v: SSAValue):
 
 
 def match_conv_wgrad(op: Operation) -> Match | None:
+    if name_of(op) == 'quant_ext.quantize_per_tensor':
+        from .conv_wgrad import match as match_gather_wgrad
+        return match_gather_wgrad(op)
     if op.name != "linalg.generic" or iterators(op) != ["parallel"] * 4 + ["reduction"] * 3:
         return None
     if [o.name for o in op.regions[0].blocks[0].ops] != ["arith.mulf", "arith.addf", "linalg.yield"]:
@@ -1203,7 +1240,7 @@ def _movement_out(op: Operation, ins: list[QIn]):
     res = op.results[0]
     if all(q.dq is None for q in ins) and etype(res) == "i8":
         return res, 1.0, None
-    if any(q.dq is None for q in ins) or etype(res) != "f32":
+    if any(q.dq is None for q in ins) or etype(res) not in ('f16', 'bf16', 'f32', 'f64'):
         return None
     qo = quant_sink(res)
     if qo is None:
@@ -1348,6 +1385,8 @@ def match_linear(op: Operation) -> Match | None:
         if len(cands) != 1:
             return None
         root, out_val, s_out, integer = cands[0], cands[0], 1.0, True
+        if 'gemmini.limb' in producer(root).attributes:
+            return None  # A refused explicit component contract has no fallback.
     else:
         return None
     srcs: dict[int, linmatch.Src] = {}
@@ -1427,23 +1466,44 @@ def _bind_dense_layouts(match):
 
 def match_all(module) -> tuple[list[Match], list[dict]]:
     """Every matched region in program order, plus recorded declines (with reasons)."""
-    from .integer_regions import match_integer_region
+    from .integer_regions import match_integer_region, has_integer_readout
+    from functools import partial
+    # A region-ABI program must cover its raw producers as well as producers
+    # with retained exact readouts. Raw-only programs keep the legacy route.
+    match_integer_region = partial(match_integer_region, allow_raw=has_integer_readout(module))
+    from .bitwise import match as match_bitwise
+    from .limbs import match as match_limb
+    from .liveness import live_source_ops, live_bindings
+    live = live_source_ops(module)
     matches, declines = [], []
+    quantized_module = any(name_of(o).startswith('quant_ext.') for o in module.walk())
     generalized_quant = any(name_of(o).startswith('quant_ext.') and
         (splat_value(o.operands[2]) != 0 or _prop_int(o,'quant_min') != -128 or _prop_int(o,'quant_max') != 127)
         for o in module.walk() if len(o.operands)>=3 and etype(o.operands[0])!='i32')
     taken: set[int] = set()
     for ordinal, op in enumerate(module.walk()):
-        if id(op) in taken:
+        if op not in live or id(op) in taken:
             continue
-        if any(any(d <= 0 for d in shape(v)) for v in (*op.operands, *op.results) if shape(v) is not None):
+        # Rank-zero reshapes have an empty *shape descriptor*, not empty data.
+        # It must not trigger the no-device-work rule for actual tensor payloads.
+        if op.name == 'arith.constant' and op.results and all(
+                use.operation.name == 'tensor.reshape' and use.index == 1 for use in op.results[0].uses):
+            continue
+        data_operands = op.operands[:1] if op.name == 'tensor.reshape' else op.operands
+        if any(any(d <= 0 for d in shape(v)) for v in (*data_operands, *op.results) if shape(v) is not None):
             declines.append(dict(ordinal=ordinal, op=op.name, reason="empty or dynamic tensor shape", aten=""))
             continue
         selected_matchers = (match_integer_region,match_convolution,match_convolution_rows,match_conv_wgrad,match_conv_input,match_contraction,match_elementwise,match_linear) if generalized_quant else (match_integer_region,*MATCHERS)
+        if not quantized_module:
+            selected_matchers = (match_bitwise, *selected_matchers)
+        if 'gemmini.limb' in op.attributes:
+            selected_matchers = (match_limb,)
         for fn in selected_matchers:
             try:
                 m = fn(op)
                 if m is not None:
+                    if id(m.root) in taken:
+                        break
                     _configure_quant(m)
                     _bind_dense_layouts(m)
             except (Decline, ValueError, OverflowError, ZeroDivisionError) as exc:
@@ -1457,4 +1517,23 @@ def match_all(module) -> tuple[list[Match], list[dict]]:
                 break
         if name_of(op).startswith("quant_ext.quantize_") and id(op) not in taken and not any(d["ordinal"] == ordinal for d in declines):
             declines.append(dict(ordinal=ordinal, op=name_of(op), reason="unsupported or unproved quantization scheme; device requires exact per-tensor signed int8 readout", aten=""))
-    return matches, declines
+    if not quantized_module:
+        arithmetic = {'arith.addf', 'arith.subf', 'arith.mulf', 'arith.divf', 'arith.negf',
+                      'arith.addi', 'arith.subi', 'arith.muli', 'arith.fptosi', 'arith.sitofp',
+                      'arith.extf', 'arith.truncf', 'arith.extsi', 'arith.extui', 'arith.trunci',
+                      'arith.uitofp', 'arith.fptoui', 'arith.divsi', 'arith.divui',
+                      'arith.andi', 'arith.ori', 'arith.xori', 'arith.cmpi'}
+        reported = {d['ordinal'] for d in declines}
+        for ordinal, candidate in enumerate(module.walk()):
+            if candidate not in live:
+                continue
+            if id(candidate) in taken or ordinal in reported or any(k.startswith('prov.quant.') for k in candidate.attributes):
+                continue
+            if candidate.results and all(not list(r.uses) for r in candidate.results):
+                continue
+            if candidate.name in ('linalg.matmul', 'linalg.batch_matmul') or (
+                    candidate.name == 'linalg.generic' and any(o.name in arithmetic for o in candidate.walk())):
+                declines.append(dict(ordinal=ordinal, op=candidate.name,
+                    reason='no exact integer schedule for unquantized data arithmetic or numeric conversion',
+                    aten=getattr(candidate.attributes.get('prov.aten'), 'data', '')))
+    return live_bindings(matches, live), declines

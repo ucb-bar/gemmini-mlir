@@ -1,4 +1,4 @@
-"""Source-bound seeded integer MAC plus exact Gemmini narrowing readout.
+"""Source-bound seeded integer MAC with full-width readout and retained host quantization.
 
 Only a checked closed body grants semantics. Provenance describes bindings but
 never substitutes for that check. Unbounded runtime seeds stay on the host:
@@ -16,6 +16,57 @@ from .match import (Match, Decline, producer, shape, dense_values, splat_value,
                     _attr_of, _scalar_const, identity_map, generic_maps, iterators)
 
 
+def candidate_readouts(op):
+    """Follow integer values only through static, bit-preserving tensor layouts.
+
+    Grouped convolutions concatenate independently computed numerator matrices
+    before a shared channel readout. These layouts stay on the host; their
+    presence does not change the integer producer or move rounding boundaries.
+    """
+    from .views import reindex_shape
+    from .match import etype
+    pending, visited = [op.results[0]], set()
+    while pending:
+        value = pending.pop()
+        if value in visited:
+            continue
+        visited.add(value)
+        for use in value.uses:
+            user = use.operation
+            if getattr(user.attributes.get('prov.quant.arithmetic'), 'data', None) == 'exact':
+                yield user
+            if len(user.results) != 1 or etype(user.results[0]) != 'i32':
+                continue
+            if user.name in ('tensor.reshape', 'tensor.collapse_shape', 'tensor.expand_shape', 'tensor.cast'):
+                if use.index != 0:
+                    continue
+                try:
+                    reindex_shape(user)
+                except ValueError:
+                    continue
+            elif user.name == 'linalg.transpose':
+                if use.index != 0:
+                    continue
+                perm = list(user.properties['permutation'].iter_values())
+                if sorted(perm) != list(range(len(shape(value)))):
+                    continue
+                if tuple(shape(value)[i] for i in perm) != shape(user.results[0]):
+                    continue
+            elif user.name == 'tensor.concat':
+                axis = int(user.properties['dim'].value.data)
+                output = shape(user.results[0])
+                if not 0 <= axis < len(output) or any(
+                        etype(v) != 'i32' or len(shape(v)) != len(output) or any(
+                            a != b for i,(a,b) in enumerate(zip(shape(v),output)) if i != axis)
+                        for v in user.operands):
+                    continue
+                if sum(shape(v)[axis] for v in user.operands) != output[axis]:
+                    continue
+            else:
+                continue
+            pending.append(user.results[0])
+
+
 def readout(op):
     """Identify the source readout; retain its exact host implementation.
 
@@ -23,9 +74,7 @@ def readout(op):
     an explicit float bias or substitute a rounded product for the rational pair.
     """
     from .quant_schema import attributes, ratios
-    uses = list(op.results[0].uses)
-    for use in uses:
-        reader = use.operation
+    for reader in candidate_readouts(op):
         if reader.name != 'linalg.generic' or len(reader.results) != 1:
             continue
         if getattr(reader.attributes.get('prov.quant.arithmetic'),'data',None) != 'exact':
@@ -35,8 +84,10 @@ def readout(op):
         require(getattr(attrs.get('accumulator'),'data',None)=='i32','readout accumulator is not i32')
         require(getattr(attrs.get('numerics'),'data',None)=='integer_readout','readout numerics are not exact integer')
         factors = ratios(attrs)
-        require(all(s>0 for s in factors),'nonpositive exact readout scale')
-        require(len(factors) in (1,shape(op.results[0])[-1]),'readout scale channel extent')
+        require(all(s != 0 for s in factors),'zero exact readout coefficient')
+        channels = shape(reader.operands[0])
+        require(channels is not None and len(factors) in (1,channels[-1] if channels else 1),
+                'readout scale channel extent')
         if any(k.startswith('prov.quant.') for k in op.attributes):
             producer_attrs = attributes(op,'contraction')
             require(getattr(producer_attrs.get('host_only'),'data',None) != 'true','host-only source contraction')
@@ -44,10 +95,15 @@ def readout(op):
     return None
 
 
+def contraction(op):
+    return (match_integer_gemm(op, require_zero=False) or
+            match_integer_gemm(op, require_zero=False, operand_dtype="i32"))
+
+
 def has_integer_readout(module):
-    return any(match_integer_gemm(op, require_zero=False) is not None and
-               any(getattr(use.operation.attributes.get('prov.quant.arithmetic'),'data',None)=='exact'
-                   for use in op.results[0].uses)
+    return any(contraction(op) is not None and
+               any(getattr(reader.attributes.get('prov.quant.arithmetic'),'data',None)=='exact'
+                   for reader in candidate_readouts(op))
                for op in module.walk())
 
 
@@ -75,15 +131,22 @@ def seed_guard(value):
     return guard, guard.operands[0], (int(lower),int(upper))
 
 
-def match_integer_region(op):
-    dims = match_integer_gemm(op, require_zero=False)
+def match_integer_region(op, *, allow_raw=False):
+    dims = contraction(op)
     if dims is None:
         return None
     selected = readout(op)
     if selected is None:
-        return None
-    reader, scale, relu = selected
-    require(dims.batch == 1 and len(shape(op.operands[0])) == 2, 'seeded readout batching is not implemented')
+        if not allow_raw or not _zero_init(op.operands[2]):
+            return None
+        if any(k.startswith('prov.quant.') for k in op.attributes):
+            from .quant_schema import attributes
+            attributes(op,'contraction')
+        scale, relu = None, False
+    else:
+        reader, scale, relu = selected
+    rank = len(shape(op.operands[0]))
+    batch = dims.batch if rank == 3 else 0
     seed = op.operands[2]
     consumed = [op]
     bias = not _zero_init(seed)
@@ -96,7 +159,7 @@ def match_integer_region(op):
         seed_op = producer(seed)
         if seed_op is not None and seed_op.name == 'linalg.broadcast':
             dimensions = list(seed_op.properties['dimensions'].iter_values())
-            require(dimensions == [0] and shape(seed_op.operands[0]) == (dims.n,), 'non-channel seed broadcast')
+            require(dimensions == list(range(rank - 1)) and shape(seed_op.operands[0]) == (dims.n,), 'non-channel seed broadcast')
             consumed.append(seed_op)
             seed = seed_op.operands[0]
             bias_rows = False
@@ -120,13 +183,26 @@ def match_integer_region(op):
             values = np.asarray(values, np.int32)
         else:
             runtime_seed = seed
-    kernel = ops.matmul('aten.addmm.default' if bias else 'aten.mm.default', dims.m, dims.k, dims.n,
-                        s_out=None, bias=bias, bias_const=values,
-                        bias_rows=bias_rows, relu=relu, bias_range=guarded_range)
-    kernel.meta.update(integer_readout=True, dimensions=dict(batch=1,m=dims.m,n=dims.n,k=dims.k),
+    operands = [('a', op.operands[0]), ('b', op.operands[1])]
+    if str(op.operands[0].type.get_element_type()) == 'i32':
+        from .centered_regions import kernel as centered_kernel
+        kernel, operands, producers = centered_kernel(op, dims, batch, bias, values, bias_rows, guarded_range)
+        consumed.extend(producers)
+    else:
+        kernel = ops.matmul('aten.bmm.default' if batch else 'aten.addmm.default' if bias else 'aten.mm.default', dims.m, dims.k, dims.n,
+                            batch=batch, s_out=None, bias=bias, bias_const=values,
+                            bias_rows=bias_rows, relu=relu, bias_range=guarded_range)
+    kernel.meta.update(output_dtype='i32', scale=1, relu=False, bias=bias,
+                       integer_producer=True, integer_readout=selected is not None, raw_integer=selected is None,
+                       dimensions=dict(batch=dims.batch,m=dims.m,n=dims.n,k=dims.k),
                        seed=('guarded_runtime' if runtime_seed is not None else 'constant') if bias else 'zero')
-    kernel.meta.update(readout="full_i32", requantization="retained_source_exact_integer",
-                       scale_numerator=[str(v.numerator) for v in scale],scale_denominator=[str(v.denominator) for v in scale])
-    return Match(kernel.op, op, consumed, [('a', op.operands[0]), ('b', op.operands[1])] + ([('bias',runtime_seed)] if runtime_seed is not None else []),
+    kernel.meta.update(readout='full_i32',
+                       requantization='retained_source_exact_integer' if selected is not None else 'none')
+    if scale is not None:
+        kernel.meta.update(scale_numerator=[str(v.numerator) for v in scale],
+                           scale_denominator=[str(v.denominator) for v in scale])
+    return Match(kernel.op, op, consumed, operands + ([('bias',runtime_seed)] if runtime_seed is not None else []),
                  ('out', op.results[0]), kernel,
-                 numeric=dict(integer_readout=True, scale=scale, relu=relu, seed=None if values is None else values.tolist(), runtime_seed=runtime_seed is not None))
+                 numeric=dict(integer_producer=True, integer_readout=selected is not None, raw_integer=selected is None, scale=scale, relu=relu, seed=None if values is None else values.tolist(), runtime_seed=runtime_seed is not None,
+                              **(dict(centered_byte_contraction=kernel.meta["centered_byte_contraction"])
+                                 if "centered_byte_contraction" in kernel.meta else {})))

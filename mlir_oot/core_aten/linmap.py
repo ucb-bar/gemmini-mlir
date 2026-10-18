@@ -29,6 +29,70 @@ class NotLinear(Exception):
     pass
 
 
+class _UninterpretedBits:
+    """A pure bit manipulation which must be discarded by a proved selector."""
+
+
+def _finite_byte_form(value, dtype):
+    """Prove no NaN/Inf for a rational affine form over finite storage bytes."""
+    formats = {'f16': (11,15), 'bf16': (8,127), 'f32': (24,127), 'f64': (53,1023)}
+    if dtype not in formats or isinstance(value, _UninterpretedBits):
+        return False
+    if isinstance(value, Sym):
+        bound = np.abs(np.asarray(value.const, object))
+        for _,_,coefficient in value.terms:
+            bound = bound + 128*np.abs(coefficient)
+    else:
+        bound = np.abs(np.asarray(value, object))
+    precision, exponent = formats[dtype]
+    maximum = (Q(2)-Q(1,1 << (precision-1)))*(1 << exponent)
+    return all(abs(v) <= maximum for v in np.asarray(bound).flat)
+
+
+def exact_float_widening(source, target):
+    formats = {'f16': (11, -24, 15), 'bf16': (8, -133, 127),
+               'f32': (24, -149, 127), 'f64': (53, -1074, 1023)}
+    if source not in formats or target not in formats:
+        return False
+    p, low, high = formats[source]
+    q, minimum, maximum = formats[target]
+    return q >= p and minimum <= low and maximum >= high
+
+
+def inverse_float_widening(op):
+    """Recognize a literal inverse of an exact widening, including cast generics."""
+    value = op.operands[0]
+    if isinstance(value, BlockArgument):
+        block = value.owner
+        parent = block.parent_op()
+        if parent is None or parent.name != 'linalg.generic' or len(parent.results) != 1:
+            return False
+        if (value.index >= len(parent.operands)-1 or
+                not all(_identity_like(m.data) for m in _attr(parent, 'indexing_maps')) or
+                _shape(parent.operands[value.index]) != _shape(parent.results[0])):
+            return False
+        value = parent.operands[value.index]
+    if not isinstance(value, OpResult):
+        return False
+    producer = value.owner
+    if producer.name == 'linalg.generic' and len(producer.operands) == 2:
+        maps = _attr(producer, 'indexing_maps')
+        body = list(producer.regions[0].blocks[0].ops)
+        if not all(_identity_like(m.data) for m in maps) or len(body) != 2:
+            return False
+        cast, yielded = body
+        if (cast.name != 'arith.extf' or yielded.name != 'linalg.yield'
+                or list(cast.operands) != [producer.regions[0].blocks[0].args[0]]
+                or list(yielded.operands) != [cast.results[0]]):
+            return False
+    elif producer.name == 'arith.extf':
+        cast = producer
+    else:
+        return False
+    source, target = str(cast.operands[0].type), str(cast.results[0].type)
+    return exact_float_widening(source, target) and source == str(op.results[0].type)
+
+
 @dataclass
 class Sym:
     """Elementwise symbolic linear form over region inputs; arrays share one shape."""
@@ -55,11 +119,11 @@ class Sym:
         return Sym(list(self.terms), self.const + k * np.asarray(other, object))
 
     def take(self, index):
-        return Sym([(s, i[index], c[index]) for s, i, c in self.terms], np.asarray(self.const)[index]
+        return Sym([(s, np.asarray(i)[index], np.broadcast_to(c, np.shape(i))[index]) for s, i, c in self.terms], np.asarray(self.const)[index]
                    if np.ndim(self.const) else self.const)
 
     def reshape(self, shp):
-        return Sym([(s, i.reshape(shp), c.reshape(shp)) for s, i, c in self.terms],
+        return Sym([(s, np.asarray(i).reshape(shp), np.broadcast_to(c, np.shape(i)).reshape(shp)) for s, i, c in self.terms],
                    np.asarray(self.const).reshape(shp) if np.ndim(self.const) else np.full(shp, self.const))
 
     def compact(self):
@@ -168,6 +232,8 @@ class Region:
     dequantized tensor: coefficient = its scale; a plain integer tensor: 1), or None.
     """
 
+    sum_operations = ('arith.addf',)
+
     def __init__(self, leaf, max_points: int = 1 << 23):
         self.leaf = leaf
         self.memo: dict[SSAValue, object] = {}
@@ -196,6 +262,8 @@ class Region:
             raise NotLinear("unbound block argument")
         op = v.owner
         val = self._eval_op(op, list(op.results).index(v))
+        if isinstance(val, _UninterpretedBits):
+            raise NotLinear('unproved floating payload bits affect tensor output')
         self.memo[v] = val
         if op not in self.ops:
             self.ops.append(op)
@@ -210,9 +278,36 @@ class Region:
             return np.full(_shape(op.results[0]), s)
         if nm == "tensor.empty":
             return np.zeros(_shape(op.results[0]), dtype=object)
-        if nm in ("tensor.collapse_shape", "tensor.expand_shape", "tensor.cast"):
-            x = self.tensor(op.operands[0])
+        if nm == "tensor.extract":
+            return self._scalar(op, [self.tensor(v) for v in op.operands], {}, [], np.asarray(True))
+        if nm == "tensor.from_elements":
             shp = _shape(op.results[0])
+            values = [self.tensor(v) for v in op.operands]
+            if any((v.shape if isinstance(v, Sym) else np.shape(v)) != () for v in values):
+                raise NotLinear("from_elements requires scalar elements")
+            if not any(isinstance(v, Sym) for v in values):
+                return np.asarray(values, dtype=object).reshape(shp)
+            # Embed each scalar linear form in its own output element. This
+            # covers rank-zero reduction readouts and general scalar assembly.
+            terms, constants = [], []
+            for position, value in enumerate(values):
+                if not isinstance(value, Sym):
+                    value = Sym([], value)
+                constants.append(np.asarray(value.const).item())
+                for sid, index, coefficient in value.terms:
+                    indices = np.zeros(len(values), dtype=np.int64)
+                    coefficients = np.zeros(len(values), dtype=object)
+                    indices[position] = np.asarray(index).item()
+                    coefficients[position] = np.asarray(coefficient).item()
+                    terms.append((sid, indices.reshape(shp), coefficients.reshape(shp)))
+            return Sym(terms, np.asarray(constants, dtype=object).reshape(shp))
+        if nm in ("tensor.reshape", "tensor.collapse_shape", "tensor.expand_shape", "tensor.cast"):
+            from .views import reindex_shape
+            try:
+                shp = reindex_shape(op)
+            except ValueError as exc:
+                raise NotLinear(str(exc)) from exc
+            x = self.tensor(op.operands[0])
             if isinstance(x, Scatter):
                 return Scatter(shp, x.base.reshape(shp) if isinstance(x.base, Sym) else np.asarray(x.base).reshape(shp),
                                x.updates)
@@ -220,7 +315,7 @@ class Region:
         if nm == 'linalg.reduce':
             block=op.regions[0].blocks[0]
             body=list(block.ops)
-            if [o.name for o in body]!=['arith.addf','linalg.yield'] or set(body[0].operands)!=set(block.args) or list(body[1].operands)!=[body[0].results[0]]:
+            if len(body)!=2 or body[0].name not in self.sum_operations or body[1].name!='linalg.yield' or set(body[0].operands)!=set(block.args) or list(body[1].operands)!=[body[0].results[0]]:
                 raise NotLinear('reduction is not a closed sum')
             value=self.tensor(op.operands[0]);init=self.tensor(op.operands[1])
             dims=tuple(_attr(op,'dimensions').iter_values())
@@ -377,6 +472,8 @@ class Region:
                 continue
             t = self.tensor(x)
             idx = tuple(_affine(m, ivs, dims))
+            if any(np.any((i < 0) | (i >= extent)) for i, extent in zip(idx, _shape(x))):
+                raise NotLinear('out-of-bounds generic input map')
             env[block.args[k]] = t.take(idx) if isinstance(t, Sym) else np.asarray(t)[idx]
         if not red:
             res = self._block(block, env, ivs, np.ones(dims, bool))
@@ -445,6 +542,71 @@ class Region:
         return self.tensor(v)
 
     def _scalar(self, op, vals, env, ivs, mask):
+        # Native frontend add/sub now carries FMA and NaN payload selectors.
+        # Under this interpreter's exact-rational quantized contract FMA is a
+        # product plus an add, with no extra rounding boundary. Payload bit
+        # manipulation may disappear only behind a statically proved choice.
+        if op.name == 'arith.select' and not isinstance(vals[0], (Sym, _UninterpretedBits)):
+            condition = np.asarray(vals[0], bool)
+            if np.all(condition):
+                return vals[1]
+            if not np.any(condition):
+                return vals[2]
+        if op.name == 'arith.cmpf' and int(_attr(op, 'predicate').value.data) == 14:
+            dtype = str(op.operands[0].type)
+            if all(_finite_byte_form(v,dtype) for v in vals):
+                return np.zeros(np.broadcast_shapes(*(v.shape if isinstance(v,Sym) else np.shape(v) for v in vals)),bool)
+            raise NotLinear('unordered float comparison has no finite byte-domain proof')
+        if op.name == 'arith.bitcast':
+            if isinstance(vals[0], (Sym, _UninterpretedBits)):
+                return _UninterpretedBits()
+            import struct
+            source, target = str(op.operands[0].type), str(op.results[0].type)
+            formats = {'f16': ('e',16), 'f32': ('f',32), 'f64': ('d',64)}
+            if source in formats or target in formats:
+                fmt,bits = formats.get(source,formats.get(target))
+                def cast(v):
+                    if source in formats:
+                        raw = int.from_bytes(struct.pack('<'+fmt,float(v)), 'little')
+                        return raw-(1 << bits) if raw >= (1 << (bits-1)) else raw
+                    result = struct.unpack('<'+fmt,(int(v) % (1 << bits)).to_bytes(bits//8,'little'))[0]
+                    return Q(result) if np.isfinite(result) else _UninterpretedBits()
+                result = np.asarray([cast(v) for v in np.asarray(vals[0]).flat],object).reshape(np.shape(vals[0]))
+                return _UninterpretedBits() if any(isinstance(v,_UninterpretedBits) for v in result.flat) else result
+        if any(isinstance(v, _UninterpretedBits) for v in vals):
+            if op.name == 'arith.ori':
+                return _UninterpretedBits()
+            raise NotLinear('unproved floating payload bits affect data')
+        if op.name == 'math.fma':
+            a,b,c = vals
+            if isinstance(a,Sym) and isinstance(b,Sym):
+                raise NotLinear('product of two inputs')
+            product = a.scale(np.asarray(b,object)) if isinstance(a,Sym) else b.scale(np.asarray(a,object)) if isinstance(b,Sym) else np.asarray(a,object)*np.asarray(b,object)
+            return (product if isinstance(product,Sym) else Sym([],product)).add(c) if isinstance(product,Sym) or isinstance(c,Sym) else product+c
+        # Index arithmetic must not silently wrap numpy int64 or round through
+        # floating division. A static cast/wrap we do not prove stays on host.
+        integer_ops = {'arith.addi', 'arith.subi', 'arith.muli', 'arith.divsi', 'arith.divui',
+                       'arith.floordivsi', 'arith.ceildivsi', 'arith.remsi', 'arith.remui',
+                       'arith.extsi', 'arith.extui', 'arith.trunci', 'arith.index_cast', 'arith.index_castui'}
+        checked = op.name in integer_ops and not any(isinstance(v, Sym) for v in vals)
+        if checked:
+            vals = [np.asarray(v, object) for v in vals]
+            if op.name in ('arith.extui', 'arith.index_castui') and np.any(vals[0] < 0):
+                raise NotLinear('static unsigned cast needs a nonnegative range proof')
+            if op.name in ('arith.divsi', 'arith.divui', 'arith.floordivsi', 'arith.ceildivsi', 'arith.remsi', 'arith.remui') and np.any(vals[1] == 0):
+                raise NotLinear('zero divisor in static integer index arithmetic')
+        value = self._scalar_impl(op, vals, env, ivs, mask)
+        if checked and op.results:
+            dtype = str(op.results[0].type)
+            bits = 64 if dtype == 'index' else int(dtype[1:]) if dtype.startswith('i') and dtype[1:].isdigit() else None
+            if bits is not None:
+                lower, upper = (0, 2) if bits == 1 else (-(1 << (bits-1)), 1 << (bits-1))
+                data = np.asarray(value, object)
+                if np.any(data < lower) or np.any(data >= upper):
+                    raise NotLinear('static integer cast/arithmetic needs a nonoverflow proof')
+        return value
+
+    def _scalar_impl(self, op, vals, env, ivs, mask):
         nm = op.name
         f = _is_float(op.results[0]) if op.results else False
         if nm == "arith.constant":
@@ -456,6 +618,10 @@ class Region:
         if nm in ("arith.sitofp", "arith.uitofp"):
             return np.asarray(vals[0], object)
         if nm in ("arith.extf", "arith.truncf"):
+            if (isinstance(vals[0], Sym)
+                    and not exact_float_widening(str(op.operands[0].type), str(op.results[0].type))
+                    and not inverse_float_widening(op)):
+                raise NotLinear('floating narrowing inside a quantized region needs an exactness proof')
             return vals[0]
         if nm in ("arith.fptosi", "arith.fptoui"):
             if isinstance(vals[0], Sym):
@@ -522,13 +688,15 @@ class Region:
         if nm == "arith.negf":
             return -ia
         if nm in ("arith.divsi",):
-            return np.where(ib != 0, np.trunc(ia / np.where(ib == 0, 1, ib)), 0).astype(np.int64)
+            quotient = np.frompyfunc(lambda x, y: 0 if y == 0 else (abs(x)//abs(y)) * (-1 if (x < 0) != (y < 0) else 1), 2, 1)
+            return quotient(ia, ib)
         if nm in ("arith.divui", "arith.floordivsi"):
             return np.floor_divide(ia, np.where(ib == 0, 1, ib))
         if nm == "arith.ceildivsi":
             return -np.floor_divide(-ia, np.where(ib == 0, 1, ib))
         if nm in ("arith.remsi",):
-            return np.fmod(ia, np.where(ib == 0, 1, ib))
+            remainder = np.frompyfunc(lambda x, y: 0 if y == 0 else (abs(x) % abs(y)) * (-1 if x < 0 else 1), 2, 1)
+            return remainder(ia, ib)
         if nm == "arith.remui":
             return np.mod(ia, np.where(ib == 0, 1, ib))
         if nm in ("arith.minsi", "arith.minui", "arith.minimumf", "arith.minnumf"):
@@ -542,7 +710,13 @@ class Region:
         if nm == "arith.xori":
             return ia ^ ib
         if nm == "arith.cmpi":
-            return _CMPI[int(_attr(op, "predicate").value.data)](ia, ib)
+            predicate = int(_attr(op, "predicate").value.data)
+            if predicate >= 6:
+                dtype = str(op.operands[0].type)
+                bits = 64 if dtype == 'index' else op.operands[0].type.width.data
+                unsigned = np.frompyfunc(lambda x: int(x) % (1 << bits),1,1)
+                ia,ib = unsigned(np.asarray(ia,object)),unsigned(np.asarray(ib,object))
+            return _CMPI[predicate](ia, ib)
         if nm == "arith.cmpf":
             return _CMPF[int(_attr(op, "predicate").value.data)](ia, ib)
         raise NotLinear(f"unsupported body op {nm}")
@@ -569,7 +743,16 @@ class Region:
 
 def _affine(amap, ivs, dims):
     """Evaluate the actual affine expressions, including floor/mod, exactly."""
-    return [np.broadcast_to(np.asarray(v,dtype=np.int64),dims) for v in amap.eval(ivs,[])]
+    if amap.num_symbols:
+        raise NotLinear('unbound affine symbols')
+    values = amap.eval([np.asarray(iv, object) for iv in ivs], [])
+    out = []
+    for value in values:
+        data = np.asarray(value, object)
+        if np.any(data < -(1 << 63)) or np.any(data >= (1 << 63)):
+            raise NotLinear('affine index exceeds the signed 64-bit address range')
+        out.append(np.broadcast_to(np.asarray(data, dtype=np.int64), dims))
+    return out
 
 
 def _identity_like(amap) -> bool:
@@ -591,8 +774,8 @@ class LinearMap:
     sources: dict
 
 
-def extract(root: SSAValue, leaf) -> tuple[LinearMap, list[Operation]]:
-    reg = Region(leaf)
+def extract(root: SSAValue, leaf, *, region_type=Region) -> tuple[LinearMap, list[Operation]]:
+    reg = region_type(leaf)
     val = reg.tensor(root)
     shp = _shape(root)
     n = int(np.prod(shp)) if shp else 1
