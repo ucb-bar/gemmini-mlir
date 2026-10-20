@@ -6,6 +6,119 @@ changes, exact recombination and final dtype semantics. The provider owns the
 integer device schedules and proves their accumulator bounds. No family grants
 permission to replace a native operation with lossy quantization.
 
+## F3: quantized movement storage codes
+
+Closed movement selectors between per-tensor byte DQ and Q boundaries use
+`bindings[].numeric.readout="storage_codes"` when **every** input and the output
+have identical reduced scale rationals, zero points, quantization ranges and
+storage dtypes. This is a semantic selector proof; provenance names never
+choose the schedule. It covers the same static selectors as F1, plus lossless
+float widening inside a quantized dtype copy. Arithmetic identities, reductions,
+data-dependent selectors and lossy conversions do not qualify.
+
+For legal incoming codes `qmin <= c <= qmax`, with positive scale `s` and
+integer zero point `z`, `clamp(RNE((c-z)*s/s)+z) = c`. The device therefore
+loads and stores byte codes through scratchpad with unit scales. There is no
+accumulator access, signed/unsigned repacking, i32 scratch/readout or runtime
+requantization. Unsigned byte storage retains its original bits. Literal
+elements (pads and constant-only fills) are quantized once during compilation,
+using exact rational RNE, zero point and clamp, then loaded as literal bytes.
+Constant-only selectors may have an empty input proof. Different qparams retain
+the existing full-i32 device schedule and exact rational host requantization.
+The original input quantization and final dequantization remain source host work.
+
+The binding numeric record and kernel metadata contain:
+
+- `family="movement"`, `readout="storage_codes"`, `requantization="none"`,
+  `exact_arithmetic=true`;
+- `identical_qparam_proof.method="closed_static_selectors_identical_qparams"`;
+- `identical_qparam_proof.inputs`, indexed by kernel input name, and `.output`.
+  Each records `operation_ordinal` of the source DQ/Q, reduced decimal-string
+  `scale_numerator`/`scale_denominator`, `zero_point`, `quant_min`, `quant_max`,
+  `storage_dtype`, and `source_quant_attributes` containing the original printed
+  `prov.quant.*` attributes. Historical IR without rational provenance derives
+  its rational from the authenticated constant operand; current captures carry
+  the rational attributes. Known schema, operand/provenance consistency and
+  placement policies are still checked;
+- the identity equation, declared input-code range precondition, and
+  `literal_quantization="exact_rational_RNE_once"`.
+
+`source_sha256` authenticates the original bytes; `source_operation_ordinal`
+identifies the final selector carrier, `root_ordinal` the Q boundary, and
+`replaced_ordinals` the closed selector island and consumed Q/DQ operations.
+Shared DQ uses outside the island remain live after rewriting. These proofs
+participate in the kernel digest so deduplication cannot substitute another
+quantization contract. `kernels[].requantization` is empty. The provider's
+`admit_numeric_schedule` returns `device_readout="storage_codes"` and the same
+proof in `kernels[].schedule`, after auditing the emitted scratchpad stream.
+
+### Merlin consumer requirement
+
+The current non-contraction region route already accepts these catalog records:
+`merlin/targetgen/core_aten_device.py::region_routing_for_bundle` delegates to
+the provider, and `merlin/llvmlower/device_build.py::apply_region_offload` checks
+nonempty bindings and authenticates the artifacts. No Merlin edit is necessary
+to execute this route. To independently enforce the new numeric record, that
+region-admission boundary must validate `bindings[].numeric.readout`, re-read
+the recorded DQ/Q ordinals from the source with matching `source_sha256`, compare
+all six qparam fields (rational scale as a pair), and authenticate the closed
+selector and scratchpad-only kernel proof. It must retain input Q/final DQ and
+require no runtime requantization for `storage_codes`.
+
+`merlin/targetgen/core_aten_spec_int8.py::provider_coverage` currently requires
+`kernels[].schedule.readout="full_i32"` for arithmetic integer readouts. Keep
+that check for arithmetic. If this checker is extended to movement islands,
+accept `schedule.readout="storage_codes"` only with the identity proof above;
+do not treat a byte result type or an `exact_arithmetic` flag as sufficient.
+This change does not authorize arithmetic narrowing or floating readout scales.
+
+### Bounded layout schedules
+
+Structural copies, affine permutation/projection generics, transpose, concat,
+broadcast, static slice/insert, literal fills and dense shape changes use
+`selector_representation="shape_stride_map"`. Quantized matching walks a closed
+graph of these primitives to its DQ leaves, including composed pad/repeat forms.
+Native movement keeps ordered element-width byte groups. No tensor-sized
+coefficient/index arrays or per-element Python objects are constructed on this
+path. Provenance names do not affect recognition or scheduling.
+
+`CompactInstructions` retains explicit affine CPU loops before encoding, with
+fixed command fields/local addresses and affine DRAM byte offsets. Full tiles
+and tails have separate constant forms. LLVM emission consumes that loop tree
+directly; it does not first expand a stream and then discover loops. Command
+counts still describe dynamic primitive instructions. Hazard lint and the
+encoding round-trip check stream the expansion in O(tiles) time without storing
+it. Kernel digests authenticate the canonical loop descriptors. Form verification
+checks each template because only pointer offsets vary in these loops.
+
+Different qparams use full-i32 widening and the existing exact integer host
+readout. For a closed selector graph, pointwise requantization commutes with
+selection: each distinct input may be widened and exactly quantized into private
+destination-code storage before the DMA graph. It undergoes exactly one RNE and
+clamp; repeated selections copy that code. Literals receive their one output
+quantization at compilation. `Readout.after` records the primitive-stream
+boundary before subsequent DMA reads its converted storage. This changes no
+native-dtype arithmetic or numeric policy. Direct movement helpers may also
+use scalar readouts on disjoint destination regions; optional `placement`
+describes `(count, block, offset, stride)` or a static shape/stride/offset map.
+Uniform readout parameters emit one CPU loop without tensor-sized parameter
+arrays. These remain target ABI glue around the existing exact readout contract.
+
+Compiler resource limits are explicit: compact DMA kernels admit at most
+1,048,576 dynamic primitives and 64 MiB of total declared argument storage.
+General interpreted selector/linear fallback maps admit at most 65,536 points;
+larger unrecognized forms decline before materialization. These are compiler
+budgets, not claims about RTL capacity. Structural model-size layouts bypass
+the interpreted-map limit. Pure movement builders never delegate to dense
+linear arithmetic; already bound return producers are not rebuilt there.
+
+Merlin region admission must authenticate `full_i32` movement readouts and their
+`after` boundaries when checking a composed layout schedule, as well as the
+`storage_codes` identity proof above. It must not require every MVOUT to target
+the accumulator: scratchpad DMA after exact host conversion is byte movement.
+Accumulator MVOUTs still require full-width readout with unit scale. See
+`docs/taskD2_layout_scalability.md` for resource measurements and qualification.
+
 ## F1: opaque element movement
 
 The provider recognizes closed tensor selectors: copies, concatenation, static
@@ -205,3 +318,32 @@ GEMMs; this interface does not accept an arbitrary unexpanded convolution body.
 Numeric dtype-changing `_to_copy` is not an F1 selector; retain it after exact
 components or supply a separately proved source conversion. The existing F3
 quantized support is independent of this table.
+
+## Internal views and retained host readouts
+
+In a retained-integer-readout program, an internal `tensor.cast`,
+`tensor.reshape`, `tensor.collapse_shape`,
+`tensor.expand_shape` or `tensor.extract_slice` is left to host bufferization
+instead of receiving an independent DMA allocation. Its consumer still binds
+and checks the ordinary dense pointer ABI; required packing stays at that
+boundary. A standalone returned movement can still materialize its independent
+result on Gemmini. Pure F1 movement programs retain their complete byte
+schedules. These choices follow SSA uses and the selected numeric ABI.
+
+A source-bound integer producer with `integer_readout=true` retains its exact
+source readout on the host. Proven static selectors following that readout stay
+in the host epilogue too, allowing view/copy fusion and avoiding extra return
+buffers. Unrelated native movements in the same module remain eligible. The
+numeric binding, rational factors and source readout are unchanged.
+
+The structural DMA planner removes singleton axes after proving buffer bounds:
+their coordinates are zero, so their recorded strides make no contribution to
+any address. Contiguous byte groups can then coalesce even when a transpose
+moves singleton dimensions. This applies to every element width and does not
+alter quantization, byte order, fences or the instruction budget.
+
+Phase 1 retains these source/readout boundaries and structural DMA loops for
+functional fitting, but removes literal layout folding and requant-A/overlap.
+Literal selectors execute ordinary device movement. Provider-owned readouts use
+serial `exact_rational_RNE_v1`; see the repository ABI notes. No cost policy
+selects placement. Historical performance measurements remain on `gemmini-perf`.

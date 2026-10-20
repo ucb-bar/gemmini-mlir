@@ -1,200 +1,142 @@
-"""LLVM implementation of the exact readout ABI (host CPU, never Gemmini FP32).
-
-Integer widths are derived from the actual rational parameters and all i32
-inputs, not calibration values. Eight threshold comparisons perform one RNE.
-"""
-
-from fractions import Fraction
+"""Plain exact rational host RNE; widths cover every full-int32 input."""
 from math import lcm
 
 import numpy as np
 from xdsl.dialects import llvm
-from xdsl.dialects.builtin import (
-    DenseIntOrFPElementsAttr,
-    TensorType,
-    IntegerAttr,
-    IntegerType,
-    i8,
-    i32,
-    i64,
-)
+from xdsl.dialects.builtin import DenseIntOrFPElementsAttr, TensorType, IntegerAttr, IntegerType, i8, i32, i64
+from .exactness import rational
 
+
+from .requant import parameters
 
 def emit(emitter, readouts=None):
     s, fb = emitter.stream, emitter.fb
-    bases = {
-        a.name: fb.add(llvm.IntToPtrOp(emitter.base[i])).results[0]
-        for i, a in enumerate(s.args)
-        if a.role != "const"
-    }
+    bases = {a.name: fb.add(llvm.IntToPtrOp(emitter.base[i])).results[0]
+             for i, a in enumerate(s.args) if a.role != 'const'}
+
+    def binary(cls, a, b):
+        return fb.add(cls(a, b)).results[0]
+
+    def compare(a, b, pred):
+        return fb.add(llvm.ICmpOp(a, b, IntegerAttr(llvm.ICmpPredicateFlag(pred).to_int(), i64))).results[0]
+
+    def select(cond, a, b):
+        return fb.add(llvm.SelectOp(cond, a, b)).results[0]
+
+    def table(values, typ, suffix):
+        name = f"{emitter.symbol}__{suffix}_{len(emitter.globals)}"
+        array = llvm.LLVMArrayType(len(values), typ)
+        global_op = llvm.GlobalOp(array, name, 'internal', constant=True,
+            value=DenseIntOrFPElementsAttr.from_list(TensorType(typ, [len(values)]), values), alignment=64)
+        emitter.globals.append(global_op)
+        return fb.add(llvm.AddressOfOp(name, emitter.ptr_type)).results[0]
+
     for readout in s.readouts if readouts is None else readouts:
         outarg = next(a for a in s.args if a.name == readout.out)
-        size = int(np.prod(outarg.shape))
-        factors = [
-            (
-                np.asarray(f, dtype=object).reshape(-1)
-                if np.size(f) == size
-                else np.broadcast_to(np.asarray(f, dtype=object), outarg.shape).reshape(
-                    -1
-                )
-            )
-            for _, f in readout.terms
-        ]
-        constants = (
-            np.asarray(readout.constant, dtype=object).reshape(-1)
-            if np.size(readout.constant) == size
-            else np.broadcast_to(
-                np.asarray(readout.constant, dtype=object), outarg.shape
-            ).reshape(-1)
-        )
-        # Tensor outputs are private and cannot alias readout inputs. Share
-        # one exact body for repeated parameter classes, including spatial
-        # borders, instead of unrolling a body for every short run.
-        runs = []
-        start = 0
-        while start < size:
-            signature = tuple(Fraction(f[start]) for f in factors) + (
-                Fraction(constants[start]),
-            )
-            end = start + 1
-            while end < size and all(
-                f[end] == v for f, v in zip([*factors, constants], signature)
-            ):
-                end += 1
-            runs.append((signature, start, end))
-            start = end
+        placement = readout.placement
+        size = (int(np.prod(placement['shape'])) if isinstance(placement, dict) else
+                placement[0] if placement is not None else int(np.prod(outarg.shape)))
+        values = [f for _, f in readout.terms] + [readout.constant, readout.zero_point,
+                                                readout.quant_min, readout.quant_max]
+        uniform = all(np.ndim(v) == 0 for v in values)
+        if placement is not None and not uniform:
+            raise ValueError('structural placement requires scalar readout parameters')
+        indices = range(size)
         classes = {}
-        for signature, start, end in runs:
-            classes.setdefault(signature, []).append((start, end))
-        for signature, pieces in classes.items():
-            denominator = lcm(*(v.denominator for v in signature))
-            coeffs = [int(v * denominator) for v in signature]
-            bound = sum(abs(c) * (1 << 31) for c in coeffs[:-1]) + abs(coeffs[-1])
-            width = max(
-                64, (2 * bound).bit_length() + 2, (1024 * denominator).bit_length() + 2
-            )
-            typ = IntegerType(width)
-
+        if uniform:
+            if any(rational(v).denominator != 1 for v in values[-3:]):
+                raise ValueError('noninteger output quantization parameter')
+            signature = tuple(rational(v) for v in values[:-3]) + tuple(int(v) for v in values[-3:])
+            classes[signature] = indices
+        else:
+            params = [parameters(readout, v, outarg.shape) for v in values]
+            for ordinal, p in enumerate(indices):
+                if any(rational(f[ordinal]).denominator != 1 for f in params[-3:]):
+                    raise ValueError('noninteger output quantization parameter')
+                signature = tuple(rational(f[ordinal]) for f in params[:-3])+tuple(int(f[ordinal]) for f in params[-3:])
+                classes.setdefault(signature, []).append(int(p))
+        for signature, positions in classes.items():
+            fractions, (zp, qmin, qmax) = signature[:-3], signature[-3:]
+            denominator = lcm(*(f.denominator for f in fractions))
+            coeffs = [int(f*denominator) for f in fractions]
+            weights = coeffs[:-1]
+            if not 0 <= qmax-qmin <= 255 or not qmin <= zp <= qmax:
+                raise ValueError('invalid byte output quantization range or zero point')
+            # No reachable-value specialization: include all signed-i32 tile
+            # inputs, the constant, twice the numerator and every RNE boundary.
+            bound = abs(coeffs[-1]) + sum(abs(w)*(1 << 31) for w in weights)
+            edge = max(abs(qmin-zp), abs(qmax-zp))
+            required = max(64, (2*bound).bit_length()+2,
+                           ((2*edge+1)*denominator).bit_length()+2)
+            typ = IntegerType(required)
             def c(v):
                 return fb.const(v, typ)
-
-            def binary(cls, a, b):
-                return fb.add(cls(a, b)).results[0]
-
-            def compare(a, b, pred):
-                return fb.add(
-                    llvm.ICmpOp(
-                        a, b, IntegerAttr(llvm.ICmpPredicateFlag(pred).to_int(), i64)
-                    )
-                ).results[0]
-
-            def select(cond, a, b):
-                return fb.add(llvm.SelectOp(cond, a, b)).results[0]
+            step = positions[1]-positions[0] if len(positions) > 1 else 1
+            regular = isinstance(positions, range) or all(b-a == step for a,b in zip(positions,positions[1:]))
 
             def body(iv):
+                target = iv
+                if isinstance(placement, dict):
+                    target = fb.const(placement['offset'])
+                    for axis, (extent, stride) in enumerate(zip(placement['shape'], placement['strides'])):
+                        coord = fb.urem_i(fb.udiv_i(iv, fb.const(int(np.prod(placement['shape'][axis+1:])))), fb.const(extent))
+                        target = fb.add_i(target, fb.mul_i(coord, fb.const(stride)))
+                elif placement is not None:
+                    _, block, offset, stride = placement
+                    target = fb.add_i(fb.add_i(fb.mul_i(fb.udiv_i(iv, fb.const(block)), fb.const(stride)),
+                                              fb.urem_i(iv, fb.const(block))), fb.const(offset))
                 value = c(coeffs[-1])
-                for (name, _), weight in zip(readout.terms, coeffs):
-                    index = iv
+                for (name, _), weight in zip(readout.terms, weights):
+                    if not weight:
+                        continue
+                    index = target
                     if readout.permutations and name in readout.permutations:
                         shp, perm = readout.permutations[name]
-                        output_shape = outarg.shape
                         index = fb.const(0)
                         for axis in range(len(shp)):
                             pos = perm.index(axis)
-                            trailing_out = int(np.prod(output_shape[pos + 1 :]))
-                            coordinate = fb.urem_i(
-                                fb.udiv_i(iv, fb.const(trailing_out)),
-                                fb.const(shp[axis]),
-                            )
-                            index = fb.add_i(
-                                index,
-                                fb.mul_i(
-                                    coordinate, fb.const(int(np.prod(shp[axis + 1 :])))
-                                ),
-                            )
+                            coordinate = fb.urem_i(fb.udiv_i(target, fb.const(int(np.prod(outarg.shape[pos+1:])))), fb.const(shp[axis]))
+                            index = fb.add_i(index, fb.mul_i(coordinate, fb.const(int(np.prod(shp[axis+1:])))))
                     if readout.broadcasts and name in readout.broadcasts:
                         shp = readout.broadcasts[name]
                         index = fb.const(0)
-                        output_shape = outarg.shape
                         for axis, dim in enumerate(shp):
                             if dim == 1:
                                 continue
-                            pos = len(output_shape) - len(shp) + axis
-                            coordinate = fb.urem_i(
-                                fb.udiv_i(
-                                    iv, fb.const(int(np.prod(output_shape[pos + 1 :])))
-                                ),
-                                fb.const(dim),
-                            )
-                            index = fb.add_i(
-                                index,
-                                fb.mul_i(
-                                    coordinate, fb.const(int(np.prod(shp[axis + 1 :])))
-                                ),
-                            )
-                    raw = fb.add(
-                        llvm.LoadOp(fb.gep(bases[name], index, i32), i32)
-                    ).results[0]
+                            pos = len(outarg.shape)-len(shp)+axis
+                            coordinate = fb.urem_i(fb.udiv_i(target, fb.const(int(np.prod(outarg.shape[pos+1:])))), fb.const(dim))
+                            index = fb.add_i(index, fb.mul_i(coordinate, fb.const(int(np.prod(shp[axis+1:])))))
+                    raw = fb.add(llvm.LoadOp(fb.gep(bases[name], index, i32), i32)).results[0]
                     wide = fb.add(llvm.SExtOp(raw, typ)).results[0]
-                    value = binary(
-                        llvm.AddOp, value, binary(llvm.MulOp, wide, c(weight))
-                    )
+                    term = wide if weight == 1 else binary(llvm.MulOp, wide, c(weight))
+                    value = binary(llvm.AddOp, value, term)
                 if readout.relu:
-                    value = select(compare(value, c(0), "slt"), c(0), value)
+                    value = select(compare(value, c(0), 'slt'), c(0), value)
                 twice = binary(llvm.MulOp, value, c(2))
-                lo, hi = (
-                    c(readout.quant_min - readout.zero_point),
-                    c(readout.quant_max - readout.zero_point),
-                )
-                for _ in range(8):
+                lo, hi = c(qmin-zp), c(qmax-zp)
+                # Compare exact rationals to half-integer boundaries, without
+                # constructing a transition table or dividing/rounding twice.
+                for _ in range((qmax-qmin).bit_length()):
                     mid = binary(llvm.AShrOp, binary(llvm.AddOp, lo, hi), c(1))
-                    threshold = binary(
-                        llvm.MulOp,
-                        binary(llvm.AddOp, binary(llvm.MulOp, mid, c(2)), c(1)),
-                        c(denominator),
-                    )
-                    greater = compare(twice, threshold, "sgt")
-                    equal = compare(twice, threshold, "eq")
-                    odd = compare(binary(llvm.AndOp, mid, c(1)), c(0), "ne")
-                    above = binary(
-                        llvm.AndOp,
-                        binary(llvm.OrOp, greater, binary(llvm.AndOp, equal, odd)),
-                        compare(lo, hi, "slt"),
-                    )
-                    lo, hi = (
-                        select(above, binary(llvm.AddOp, mid, c(1)), lo),
-                        select(above, hi, mid),
-                    )
-                code = binary(llvm.AddOp, lo, c(readout.zero_point))
+                    threshold = binary(llvm.MulOp,
+                        binary(llvm.AddOp, binary(llvm.MulOp, mid, c(2)), c(1)), c(denominator))
+                    greater = compare(twice, threshold, 'sgt')
+                    equal = compare(twice, threshold, 'eq')
+                    odd = compare(binary(llvm.AndOp, mid, c(1)), c(0), 'ne')
+                    above = binary(llvm.AndOp, compare(lo, hi, 'slt'),
+                        binary(llvm.OrOp, greater, binary(llvm.AndOp, equal, odd)))
+                    lo, hi = select(above, binary(llvm.AddOp, mid, c(1)), lo), select(above, hi, mid)
+                code = binary(llvm.AddOp, lo, c(zp))
                 byte = fb.add(llvm.TruncOp(code, i8)).results[0]
-                fb.add(llvm.StoreOp(byte, fb.gep(bases[readout.out], iv, i8)))
+                fb.add(llvm.StoreOp(byte, fb.gep(bases[readout.out], target, i8)))
 
-            if len(pieces) == 1:
-                start, end = pieces[0]
-                fb.for_loop(start, end, 1, body)
+            # Regular channel strides need neither a full index table nor one
+            # loop per element, including per-column frozen biases.
+            if regular:
+                fb.for_loop(positions[0], positions[-1]+1, step, body)
             else:
-                indices = [p for start, end in pieces for p in range(start, end)]
-                name = f"{emitter.symbol}__readout_indices_{len(emitter.globals)}"
-                value = DenseIntOrFPElementsAttr.from_list(
-                    TensorType(i64, [len(indices)]), indices
-                )
-                emitter.globals.append(
-                    llvm.GlobalOp(
-                        llvm.LLVMArrayType(len(indices), i64),
-                        name,
-                        "internal",
-                        constant=True,
-                        value=value,
-                        alignment=64,
-                    )
-                )
-                table = fb.add(llvm.AddressOfOp(name, emitter.ptr_type)).results[0]
-
-                def indexed_body(ordinal):
-                    body(fb.load_i64(table, ordinal, "i64"))
-
-                fb.for_loop(0, len(indices), 1, indexed_body)
-
+                indices_ptr = table(positions, i64, 'readout_indices')
+                fb.for_loop(0, len(positions), 1, lambda ordinal: body(fb.load_i64(indices_ptr, ordinal, 'i64')))
 
 def emit_packs(emitter):
     s, fb = emitter.stream, emitter.fb

@@ -38,11 +38,13 @@ def _numel(shape) -> int:
     return int(np.prod(shape)) if len(shape) else 1
 
 
-def _begin(args) -> Stream:
+def _begin(args, constants=None) -> Stream:
     from .match import Decline
     if any(any(d <= 0 for d in a.shape) for a in args):
         raise Decline("empty or dynamic tensor shape")
     s = Stream(list(args))
+    for name, data in (constants or {}).items():
+        s.bind_constant(name,data)
     s.fence()
     s.flush()
     return s
@@ -52,7 +54,11 @@ def _end(op, s, **meta) -> Kernel:
     s.fence()
     meta.update(device_arithmetic='exact_integer',quantize_rounding='host_exact_rational_RNE' if s.readouts else 'none',
                 device_readout='full_i32' if s.readouts else 'exact_integer_storage')
-    for instruction in s.ins:
+    from .stream import CompactInstructions
+    if isinstance(s.ins,CompactInstructions):
+        require(len(s.ins) <= 1 << 20, 'DMA schedule exceeds bounded compiler instruction capacity')
+        require(sum(a.nbytes for a in s.args) <= 64 << 20, 'DMA schedule exceeds bounded compiler byte capacity')
+    for instruction in (s.ins.templates() if isinstance(s.ins,CompactInstructions) else s.ins):
         if instruction.kind == 'mvout' and instruction.a('local') & ACC_BIT:
             require(instruction.a('local') & FULL_BIT, 'accumulator readout requires full int32 width')
         if instruction.kind not in ('config_ld','config_st'): continue
@@ -168,7 +174,7 @@ def convolution(g: ConvGeom, *, s_x: float = 1.0, s_w: float = 1.0, s_out: float
 
 def convolution_nchw(g: ConvGeom, *, s_x: float, s_w: float, s_out: float, alpha: float = 1.0,
                      bias: bool = False, relu: bool = False, bias_const: np.ndarray | None = None,
-                     bias_repeat: int = 1) -> Kernel:
+                     bias_repeat: int = 1, constants=None) -> Kernel:
     """The source layout (NCHW x OIHW -> NCHW) with on-device transposes around the channels-last
     convolution: x and w are transposed into caller-provided scratch, fenced (DRAM RAW), convolved,
     fenced, and the NHWC result transposed into y.  Merlin's layout propagation can bind the
@@ -188,15 +194,15 @@ def convolution_nchw(g: ConvGeom, *, s_x: float, s_w: float, s_out: float, alpha
              Arg("ws_x", "i8", (g.n, g.h, g.w, g.cin), "scratch"),
              Arg("ws_w", "i8", (g.kh, g.kw, g.cin, g.cout), "scratch"),
              Arg("ws_y", "i32", (g.n, g.oh, g.ow, g.cout), "scratch")]
-    s = _begin(args)
+    s = _begin(args,constants)
     bname = None
     if bias:
         bname = "bias"
         if bias_const is not None:
             bname = "bias_c"
             s.const(bname, np.asarray(bias_const, np.int32).reshape(g.cout))
-    mv.emit_transpose(s, "x", [g.n, g.cin, g.h, g.w], "ws_x", [0, 2, 3, 1])
-    mv.emit_transpose(s, "w", [g.cout, g.cin, g.kh, g.kw], "ws_w", [2, 3, 1, 0])
+    _permute_into(s, "x", [g.n, g.cin, g.h, g.w], "ws_x", [0, 2, 3, 1])
+    _permute_into(s, "w", [g.cout, g.cin, g.kh, g.kw], "ws_w", [2, 3, 1, 0])
     s.fence()
     scale = Q(alpha) * Q(s_x) * Q(s_w) / Q(s_out)
     _conv_body(s, g, "ws_x", "ws_w", "ws_y", bname, 1.0, False, True, bias_repeat)
@@ -206,7 +212,7 @@ def convolution_nchw(g: ConvGeom, *, s_x: float, s_w: float, s_out: float, alpha
     return _end("aten.convolution.default", s, readout_scale=scale, accumulator_min=-bound, accumulator_max=bound, layout="NCHW,OIHW->NCHW via NHWC")
 
 
-def conv_backward_input(g, *, s_g, s_w, s_out):
+def conv_backward_input(g, *, s_g, s_w, s_out, constants=None):
     from .recipes.backward import conv_transpose
     from .requant import Readout
     g.validate()
@@ -218,7 +224,7 @@ def conv_backward_input(g, *, s_g, s_w, s_out):
             Arg('ws_g','i8',(g.n,g.oh,g.ow,g.cout),'scratch'),
             Arg('ws_w','i8',(g.kh,g.kw,g.cout,g.cin),'scratch'),
             Arg('acc','i32',(g.n,g.h,g.w,g.cin),'scratch')]
-    s = _begin(args)
+    s = _begin(args,constants)
     _permute_into(s,'g',args[0].shape,'ws_g',[0,2,3,1])
     _permute_into(s,'w',args[1].shape,'ws_w',[2,3,0,1])
     s.fence()
@@ -228,7 +234,7 @@ def conv_backward_input(g, *, s_g, s_w, s_out):
     return _end('aten.convolution_backward.default',s,output='grad_input',accumulator_min=-bound,accumulator_max=bound)
 
 
-def conv_backward_weight(g, *, s_g, s_x, s_out):
+def conv_backward_weight(g, *, s_g, s_x, s_out, constants=None):
     from .recipes.backward import conv_wgrad
     from .requant import Readout
     g.validate()
@@ -239,7 +245,7 @@ def conv_backward_weight(g, *, s_g, s_x, s_out):
             Arg('y','i8',(g.cout,g.cin,g.kh,g.kw),'output'),
             Arg('ws_x','i8',(g.n,g.h,g.w,g.cin),'scratch'),
             Arg('acc','i32',(g.kh,g.kw,g.cout,g.cin),'scratch')]
-    s = _begin(args)
+    s = _begin(args,constants)
     _permute_into(s,'x',args[1].shape,'ws_x',[0,2,3,1]); s.fence()
     conv_wgrad(s,g,'g','ws_x','acc',1,out_i32=True)
     s.readouts.append(Readout('y',[('acc',Q(s_g)*Q(s_x)/Q(s_out))],
@@ -256,6 +262,7 @@ def _dense_linear(op, out_shape, inputs, constant=0, relu=False, *, code_units=N
     from .linmatch import Src
     from .exact_linear import kernel
     n = _numel(out_shape)
+    require(n <= 1 << 16, 'dense arithmetic map exceeds bounded compiler capacity; use a structural schedule')
     outs, ids, indices, coefficients, srcs = [], [], [], [], {}
     for sid, (name, shp, index, coefficient) in enumerate(inputs):
         srcs[sid] = Src(name, tuple(shp), (code_units or {}).get(name, 1))
@@ -334,64 +341,80 @@ def _plan_kernel(op, args, plan: mv.Plan, **meta) -> Kernel:
 
 
 def clone(shape, *, s_x=1, s_out=1):
-    return _dense_linear('aten.clone.default',shape,[('x',shape,np.arange(_numel(shape)),Q(s_x)/Q(s_out))])
+    from . import layout
+    _numel(shape)
+    return layout.quantized('aten.clone.default',[shape],shape,
+        [(shape,layout.dense_strides(shape),0,layout.dense_strides(shape))],[Q(s_x)/Q(s_out)],names=['x'])
 
 
 def permute(shape, perm, *, s_x=1, s_out=1):
-    index = np.arange(_numel(shape)).reshape(shape).transpose(perm)
-    return _dense_linear('aten.permute.default',index.shape,[('x',shape,index,Q(s_x)/Q(s_out))])
+    from . import layout
+    _numel(shape)
+    require(sorted(perm)==list(range(len(shape))), 'invalid movement permutation')
+    out = tuple(shape[p] for p in perm)
+    ss = layout.dense_strides(shape)
+    return layout.quantized('aten.permute.default',[shape],out,
+        [(out,tuple(ss[p] for p in perm),0,layout.dense_strides(out))],[Q(s_x)/Q(s_out)],names=['x'])
 
 
 def _permute_into(s: Stream, x: str, shape, out: str, perm) -> None:
     """Emit a byte permutation using strided row or column DMA."""
-    perm = list(perm)
-    if perm[-1] == len(shape) - 1:
-        plan, _ = mv.permute_plan(x, list(shape), out, perm)
-        mv.emit_plan(s, plan)
-    else:
-        mv.emit_transpose(s, x, list(shape), out, perm)
+    from . import layout
+    require(x != out, 'internal layout permutation requires distinct buffers')
+    require(sorted(perm)==list(range(len(shape))), 'invalid internal layout permutation')
+    strides = layout.dense_strides(shape)
+    layout.move(s,(x,0),(out,0),tuple(shape[p] for p in perm),tuple(strides[p] for p in perm))
 
 
 def cat(shapes, dim, *, s_in=None, s_out=1):
+    from . import layout
     scales = [1]*len(shapes) if s_in is None else s_in
     dim %= len(shapes[0])
     out_shape = list(shapes[0]); out_shape[dim] = sum(sh[dim] for sh in shapes)
-    # Separate components have zero outside their source interval.
-    inputs = []
+    maps, placements = [], []
     offset = 0
     for sid,(sh,sc) in enumerate(zip(shapes,scales)):
-        index = np.zeros(out_shape,np.int64)
-        factor = np.full(out_shape,Q(0),dtype=object)
-        sl = [slice(None)]*len(out_shape); sl[dim] = slice(offset,offset+sh[dim])
-        index[tuple(sl)] = np.arange(_numel(sh)).reshape(sh)
-        factor[tuple(sl)] = Q(sc)/Q(s_out)
-        inputs.append((f'x{sid}',sh,index,factor.reshape(-1)))
+        require(all(d==dim or sh[d]==out_shape[d] for d in range(len(sh))), 'concat non-axis shape mismatch')
+        ds = layout.dense_strides(out_shape)
+        maps.append((sh,layout.dense_strides(sh),offset*ds[dim],ds))
+        placements.append((_numel(sh),sh[dim]*ds[dim],offset*ds[dim],out_shape[dim]*ds[dim]))
         offset += sh[dim]
-    return _dense_linear('aten.cat.default',out_shape,inputs)
+    return layout.quantized('aten.cat.default',shapes,out_shape,maps,[Q(sc)/Q(s_out) for sc in scales],placements=placements)
 
 
 def constant_pad_nd(shape, pad, value, *, s_x=1, s_out=1):
+    from . import layout
     lohi = [(0,0)]*len(shape)
     for i in range(len(pad)//2): lohi[-1-i] = (pad[2*i],pad[2*i+1])
-    # Negative padding is a source slice; positive padding is an exact constant.
-    slices = tuple(slice(max(-lo,0),d-max(-hi,0)) for d,(lo,hi) in zip(shape,lohi))
-    index = np.arange(_numel(shape)).reshape(shape)[slices]
-    positive = [(max(lo,0),max(hi,0)) for lo,hi in lohi]
-    mask = np.pad(np.ones(index.shape,bool),positive)
-    index = np.pad(index,positive)
-    return _dense_linear('aten.constant_pad_nd.default',index.shape,
-        [('x',shape,index,np.where(mask,Q(s_x)/Q(s_out),Q(0)).reshape(-1))],
-        np.where(mask,Q(0),Q(value)/Q(s_out)).reshape(-1))
+    out = tuple(d+lo+hi for d,(lo,hi) in zip(shape,lohi))
+    _numel(shape);_numel(out)
+    ss,ds = layout.dense_strides(shape),layout.dense_strides(out)
+    start = [max(0,-lo) for lo,_ in lohi]
+    extents = tuple(min(d,d+hi)-a for d,(_,hi),a in zip(shape,lohi,start))
+    require(all(d>0 for d in extents),'padding removes the entire input')
+    source_offset = sum(a*s for a,s in zip(start,ss))
+    offset = sum((a+lo)*s for a,(lo,_),s in zip(start,lohi,ds))
+    placement = dict(shape=extents,strides=ds,offset=offset)
+    return layout.quantized('aten.constant_pad_nd.default',[shape],out,
+        [(extents,ss,offset,ds,source_offset)],[Q(s_x)/Q(s_out)],names=['x'],placements=[placement],
+        fill_code=code(value,s_out) if any(lo>0 or hi>0 for lo,hi in lohi) else None)
 
 
 def slice_scatter(shape, src_shape, dim, start, end, step, *, s_self=1, s_src=1, s_out=1):
-    sel = [slice(None)]*len(shape); sel[dim] = slice(start,end,step)
-    index = np.arange(_numel(shape)).reshape(shape)
-    mask = np.ones(shape,bool); mask[tuple(sel)] = False
-    src_index = np.zeros(shape,np.int64); src_index[tuple(sel)] = np.arange(_numel(src_shape)).reshape(src_shape)
-    return _dense_linear('aten.slice_scatter.default',shape,
-      [('self',shape,index,np.where(mask,Q(s_self)/Q(s_out),Q(0)).reshape(-1)),
-       ('src',src_shape,src_index,np.where(mask,Q(0),Q(s_src)/Q(s_out)).reshape(-1))])
+    from . import layout
+    dim %= len(shape)
+    require(step>0,'scatter requires positive static stride')
+    start,end,step = slice(start,end,step).indices(shape[dim])
+    size = len(range(start,end,step))
+    copied = list(shape);copied[dim]=size
+    require(_numel(src_shape)==_numel(copied),'scatter source extent mismatch')
+    ds = layout.dense_strides(shape)
+    target = list(ds);target[dim]*=step
+    placement = dict(shape=tuple(copied),strides=tuple(target),offset=start*ds[dim])
+    return layout.quantized('aten.slice_scatter.default',[shape,src_shape],shape,
+        [(shape,ds,0,ds),(copied,layout.dense_strides(copied),start*ds[dim],target)],
+        [Q(s_self)/Q(s_out),Q(s_src)/Q(s_out)],names=['self','src'],staged=True,
+        placements=[None,placement])
 
 
 def full(op: str, shape, value: float, *, s_out: float, like: bool = False) -> Kernel:

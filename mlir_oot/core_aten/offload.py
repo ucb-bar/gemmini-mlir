@@ -78,7 +78,8 @@ def rewrite(source: str, manifest: dict) -> str:
         module.body.blocks[0].add_op(decl)
     fn.attributes["llvm.emit_c_interface"] = UnitAttr()
     module.verify()
-    return str(module)
+    from .storage import module_text
+    return module_text(module)
 
 
 _CT = {"i8": "int8_t", "i32": "int32_t"}
