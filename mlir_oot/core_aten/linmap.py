@@ -9,7 +9,7 @@ are numpy arrays, and every float value is a symbolic linear form ``sum coef * i
 const`` whose coefficient and index arrays span the iteration space.  Loops with
 point-dependent bounds run to the maximum trip count under a mask.  The result is the
 region's exact sparse linear map from its inputs (dequantized tensors or plain integer
-tensors) to its output, which ``linmatch`` classifies into device recipes.
+tensors) to its output, which ``exact_linear`` schedules on the device.
 
 Anything the interpreter does not model exactly (memory effects, non-linear float ops,
 data-dependent indices) raises ``NotLinear``; the region then stays on the host.
@@ -155,6 +155,24 @@ def where(cond, a, b):
     terms = [(s, i, np.where(cond, c, 0)) for s, i, c in sa.terms] + \
             [(s, i, np.where(cond, 0, c)) for s, i, c in sb.terms]
     return Sym(terms, np.where(cond, sa.const, sb.const)).compact()
+
+
+def selector(value, shape, check=lambda sid: None, compact=False):
+    """(which, indices, flat constants) when every output element reads at most one source
+    element with a unit coefficient (which -1: none), else None. ``check(sid)`` runs per term."""
+    if not isinstance(value, Sym):
+        value = Sym([], np.asarray(value, dtype=object))
+    value = value.bshape(shape).compact() if compact else value.bshape(shape)
+    n = int(np.prod(shape)) if shape else 1
+    which, indices = np.full(n, -1, np.int64), np.zeros(n, np.int64)
+    for sid, index, coefficient in value.terms:
+        c = np.asarray(coefficient).reshape(-1)
+        active = c != 0
+        if not (np.all(c[active] == 1) and np.all(which[active] == -1)):
+            return None
+        check(sid)
+        which[active], indices[active] = sid, np.asarray(index).reshape(-1)[active]
+    return which, indices, np.asarray(value.const, dtype=object).reshape(-1)
 
 
 @dataclass
@@ -611,7 +629,6 @@ class Region:
 
     def _scalar_impl(self, op, vals, env, ivs, mask):
         nm = op.name
-        f = _is_float(op.results[0]) if op.results else False
         if nm == "arith.constant":
             return np.asarray(_const(op))
         if nm == "linalg.index":

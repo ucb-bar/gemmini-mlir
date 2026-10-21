@@ -1,5 +1,4 @@
 """ABI and shape regressions from the exactness review."""
-import importlib.util
 import subprocess
 from pathlib import Path
 
@@ -8,7 +7,7 @@ import pytest
 
 from mlir_oot.core_aten import ops
 from mlir_oot.core_aten.linmap import LinearMap
-from mlir_oot.core_aten.linmatch import copy_kernel
+from mlir_oot.core_aten.exact_linear import kernel as linear_kernel
 from mlir_oot.core_aten.match import Decline
 from mlir_oot.core_aten.offload import shim_source
 
@@ -136,7 +135,7 @@ def test_empty_gather_declines_before_stride_division():
     z = np.zeros(0, dtype=np.int64)
     lm = LinearMap((2, 0), z, z, z, z.astype(float), z.astype(float), {})
     with pytest.raises(Decline, match='empty'):
-        copy_kernel('gather', lm, {}, 1)
+        linear_kernel('gather', lm, {}, 1)
 
 
 def test_nonzero_memref_offsets_are_elements_for_i32_inputs_and_outputs(tmp_path):
@@ -164,12 +163,9 @@ int main(void) {
 
 
 def test_ceil_divisor_case_is_always_generated_with_partial_windows():
-    path = Path(__file__).parent / 'iface_ext/ext_cases.py'
-    spec = importlib.util.spec_from_file_location('ext_cases_regression', path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    import ext_cases
     for representative in (False, True):
-        cb = module.cases(representative)['ws_avg_pool2d_ceil_div']
+        cb = ext_cases.cases(representative)['ws_avg_pool2d_ceil_div']
         assert cb['tensors']['A']['shape'][1] % 2 == 1
         attrs = cb['commands'][0]['attributes']
         assert attrs['ceil_mode'] and attrs['divisor_override'] == 3

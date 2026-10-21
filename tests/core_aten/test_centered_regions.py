@@ -76,7 +76,7 @@ def test_repeated_centered_bindings_share_one_unambiguous_schedule_proof():
     from xdsl.dialects import func
     from xdsl.dialects.builtin import FunctionType
     from mlir_oot.frontend.parse import parse_module
-    from test_scalar_mean_island import provider,PACKAGE,POLICY
+    from conftest import provider,PACKAGE,POLICY
     module=parse_module(source())
     fn=next(o for o in module.walk() if o.name=='func.func')
     contraction=next(o for o in fn.walk() if o.name=='linalg.matmul')
@@ -94,44 +94,32 @@ def test_repeated_centered_bindings_share_one_unambiguous_schedule_proof():
     assert len(proof['bindings'])==2 and len(proof['kernels'])==1
 
 
-def test_selected_mac_width_without_one_mesh_tile_declines_cleanly():
+@pytest.mark.parametrize('overflow,reason',[
+    ('wrap_to_16_bits','provider padded mesh K exceeds selected internal MAC bound'),
+    (None,'integer mesh has unsupported selected MAC/accumulator arithmetic')],
+    ids=['mesh_k_exceeds_mac_bound','inconsistent_mac_policy'])
+def test_selected_16_bit_mac_policy_declines_cleanly(overflow,reason):
     from copy import deepcopy
-    from test_scalar_mean_island import provider,PACKAGE,POLICY
+    from conftest import provider,PACKAGE,POLICY
     policy=deepcopy(POLICY)
     policy['numerical_semantics']['internal_arithmetic']['mac_result_bits']=16
-    policy['numerical_semantics']['internal_arithmetic']['mac_result_overflow']='wrap_to_16_bits'
+    if overflow:
+        policy['numerical_semantics']['internal_arithmetic']['mac_result_overflow']=overflow
     proof=provider().admit_numeric_schedule(source(),package=PACKAGE,numeric_policy=policy)
     assert proof['status']=='declined' and not proof['kernels'] and not proof['bindings']
-    assert proof['reason']=='provider padded mesh K exceeds selected internal MAC bound'
-
-
-def test_inconsistent_selected_mac_policy_declines_cleanly():
-    from copy import deepcopy
-    from test_scalar_mean_island import provider,PACKAGE,POLICY
-    policy=deepcopy(POLICY)
-    policy['numerical_semantics']['internal_arithmetic']['mac_result_bits']=16
-    proof=provider().admit_numeric_schedule(source(),package=PACKAGE,numeric_policy=policy)
-    assert proof['status']=='declined' and not proof['kernels']
-    assert proof['reason']=='integer mesh has unsupported selected MAC/accumulator arithmetic'
+    assert proof['reason']==reason
 
 
 def test_centered_i32_source_routes_to_proved_physical_byte_datapath(tmp_path):
-    from pathlib import Path
-    from types import SimpleNamespace
-    from merlin.targetgen.core_aten_device import selected_facts
-    from test_scalar_mean_island import provider,PACKAGE
-    (tmp_path/'model.mlir').write_text(source())
-    fixture=PACKAGE/'merlin-support/tests/fixtures/core_aten_device/facts.json'
-    with selected_facts('synthetic_core_aten',fixture) as facts:
-        route=provider().routing(tmp_path,target='synthetic_core_aten',package=PACKAGE,facts=facts,
-                                 eligible=[(None,SimpleNamespace(dtypes=('i32','i32','i32')))])
+    from conftest import synthetic_route
+    route=synthetic_route(source(),tmp_path,('i32','i32','i32'))
     assert route and callable(route.region_offload) and route.catalog_builder is None
     assert route.operand_dtype=='i8' and route.accum_dtype=='i32'
     # The route must honor a refusal when proving the prepared bytes; it must
     # not compile simply because the unprepared source had a match.
     from copy import deepcopy
     import json
-    from test_scalar_mean_island import POLICY
+    from conftest import POLICY
     policy=deepcopy(POLICY)
     policy['numerical_semantics']['internal_arithmetic']['mac_result_bits']=16
     policy['numerical_semantics']['internal_arithmetic']['mac_result_overflow']='wrap_to_16_bits'

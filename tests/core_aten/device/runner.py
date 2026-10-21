@@ -40,7 +40,6 @@ class Check:
     expected: np.ndarray
     tol: int
     label: str
-    count: int | None = None      # leading elements to compare (default: all of expected)
 
     def __post_init__(self):
         if self.tol != 0:
@@ -96,8 +95,7 @@ def write_sources(test: DeviceTest, wd: Path) -> tuple[Path, Path]:
     lines.append(f'  printf("PERF {test.name} cycles=%lu\\n", (unsigned long)(t1 - t0));')
     for i, chk in enumerate(test.checks):
         fn = "ca_check_i8" if chk.expected.dtype == np.int8 else "ca_check_i32"
-        n = chk.count if chk.count is not None else chk.expected.size
-        lines.append(f'  {fn}("{chk.label}", ca_{chk.buffer}, ca_exp{i}, {n}, {chk.tol});')
+        lines.append(f'  {fn}("{chk.label}", ca_{chk.buffer}, ca_exp{i}, {chk.expected.size}, {chk.tol});')
     lines += ["  return ca_finish();", "}", ""]
     c_path, s_path = wd / "main.c", wd / "blobs.S"
     c_path.write_text("\n".join(lines))
@@ -105,21 +103,41 @@ def write_sources(test: DeviceTest, wd: Path) -> tuple[Path, Path]:
     return c_path, s_path
 
 
-def build_elf(test: DeviceTest, wd: Path | None = None) -> Path:
-    wd = wd or work_root() / test.name
-    c_path, s_path = write_sources(test, wd)
+def link(elf: Path, sources, extra_flags=()) -> Path:
+    """Link a bare-metal Spike ELF from C/assembly sources and objects plus the riscv-tests runtime."""
     tools = env("GEMMINI_RISCV_TOOLS")
     common = env("GEMMINI_ROCC_TESTS") / "riscv-tests" / "benchmarks" / "common"
-    elf = wd / f"{test.name}.elf"
     cmd = [str(tools / "bin" / "riscv64-unknown-elf-gcc"), "-DPREALLOCATE=1", "-DMULTITHREAD=1", "-mcmodel=medany",
-           "-std=gnu99", "-O2", "-fno-common", "-fno-builtin-printf", "-fno-tree-loop-distribute-patterns", "-march=rv64gc", "-mabi=lp64d",
+           "-std=gnu99", "-O2", "-fno-common", "-fno-builtin-printf", *extra_flags, "-fno-tree-loop-distribute-patterns", "-march=rv64gc", "-mabi=lp64d",
            f"-I{HERE}", f"-I{common}", f"-I{env('GEMMINI_ROCC_TESTS') / 'riscv-tests' / 'env'}", "-nostdlib", "-nostartfiles", "-static", "-T", str(common / "test.ld"),
-           "-Wl,--no-warn-rwx-segments", str(c_path), str(s_path), *map(str, test.objects),
+           "-Wl,--no-warn-rwx-segments", *map(str, sources),
            str(common / "syscalls.c"), str(common / "crt.S"), "-lm", "-lgcc", "-o", str(elf)]
     p = subprocess.run(cmd, capture_output=True, text=True)
     if p.returncode:
         raise RuntimeError(f"ELF build failed: {p.stderr[-2000:]}")
     return elf
+
+
+def build_elf(test: DeviceTest, wd: Path | None = None) -> Path:
+    wd = wd or work_root() / test.name
+    c_path, s_path = write_sources(test, wd)
+    return link(wd / f"{test.name}.elf", [c_path, s_path, *test.objects])
+
+
+def rename_symbols(obj, out: Path, renames: dict[str, str]) -> Path:
+    """Copy an object with symbols renamed, so one ELF can link several kernels of the same name."""
+    objcopy = env("GEMMINI_RISCV_TOOLS") / "bin" / "riscv64-unknown-elf-objcopy"
+    subprocess.run([str(objcopy), *(f"--redefine-sym={old}={new}" for old, new in sorted(renames.items())),
+                    str(obj), str(out)], check=True)
+    return out
+
+
+def replay(test: DeviceTest, wd: Path, spike: bool = True):
+    """(ELF, Spike result or None): link one batched device test, audit it, and run it."""
+    from mlir_oot.golden_device_catalog import final_elf_audit
+    elf = build_elf(test, wd)
+    final_elf_audit(elf)
+    return elf, run_spike(elf) if spike else None
 
 
 @dataclass

@@ -10,6 +10,7 @@ from math import prod
 import numpy as np
 
 from . import linmap, ops
+from .exactness import code_offset, quantized
 from .bitwise import Selectors
 from .match import (Match, dequant, name_of, producer, quant_sink,
                     shape, _prop_int, _region_closed)
@@ -90,13 +91,12 @@ def structural(op, qout, ordinals):
             # Widen each source once, retain the rational host boundary, then
             # execute the entire layout DAG in destination code units.
             if q.unsigned:
-                packed = scratch(source+'__signed','i8',shape(q.value))
-                s.packs.append((source,packed));source=packed
+                source = s.signed_scratch(source, tuple(shape(q.value)))
             raw = scratch(f'raw_{i}','i32',shape(q.value))
             converted = scratch(f'converted_{i}','i8',shape(q.value))
             layout.widen(s,source,raw,shape(q.value));s.fence()
             factor = Fraction(int(record['scale_numerator']),int(record['scale_denominator']))/so
-            s.readouts.append(Readout(converted,[(raw,factor)],constant=((128 if q.unsigned else 0)-q.zero_point)*factor,
+            s.readouts.append(Readout(converted,[(raw,factor)],constant=code_offset(q)*factor,
                                       zero_point=qout.zero_point,quant_min=qout.qmin,quant_max=qout.qmax,after=len(s.ins)))
             source=converted
         names[value]=source
@@ -108,7 +108,7 @@ def structural(op, qout, ordinals):
             continue
         target = 'y' if value is root_value else scratch(f'layout_{number}','i8',shape(value))
         if constant is not None:
-            code=min(qout.qmax,max(qout.qmin,round(Fraction(constant)/so)+qout.zero_point))
+            code=quantized(Fraction(constant)/so,qout.qmin,qout.qmax,qout.zero_point)
             layout.fill(s,target,prod(shape(value)),code)
         for v,mapping in zip(values,maps):
             sh,ss,offset,ds,*source_offset=mapping
@@ -172,18 +172,11 @@ def match(op, ordinals):
     fields = ('scale_numerator', 'scale_denominator', 'zero_point',
               'quant_min', 'quant_max', 'storage_dtype')
     identical = all(all(record[k] == output[k] for k in fields) for record in inputs.values())
-    if not isinstance(value, linmap.Sym):
-        value = linmap.Sym([], np.asarray(value, dtype=object))
-    value = value.bshape(shape(root))
-    n = prod(shape(root))
-    which, indices = np.full(n, -1, np.int64), np.zeros(n, np.int64)
-    for sid, index, coefficient in value.terms:
-        c = np.asarray(coefficient).reshape(-1)
-        active = c != 0
-        if not (np.all(c[active] == 1) and np.all(which[active] == -1)):
-            return None
-        which[active], indices[active] = sid, np.asarray(index).reshape(-1)[active]
-    constants = np.asarray(value.const, dtype=object).reshape(-1)
+    found = linmap.selector(value, shape(root))
+    if found is None:
+        return None
+    which, indices, constants = found
+    n = which.size
     if any(v != 0 for v in constants[which >= 0]):
         return None
     s = ops._begin([Arg(f'x{i}', 'i8', shape(q.value), 'input') for i, q in enumerate(sources)] +
@@ -198,14 +191,12 @@ def match(op, ordinals):
             s._index[name]=len(s.args);s.args.append(Arg(name,dtype,shape(root),'scratch'))
         for i,q in enumerate(sources):
             if q.unsigned:
-                packed=f'x{i}__signed'
-                s._index[packed]=len(s.args);s.args.append(Arg(packed,'i8',shape(q.value),'scratch'))
-                s.packs.append((names[i],packed));names[i]=packed
+                names[i]=s.signed_scratch(names[i],shape(q.value),f'x{i}__signed')
     if np.any(which < 0):
         scale = Fraction(int(output['scale_numerator']), int(output['scale_denominator']))
         codes = np.zeros(n, np.uint8)
         for p in np.flatnonzero(which < 0):
-            code = min(qout.qmax, max(qout.qmin, round(Fraction(constants[p]) / scale) + qout.zero_point))
+            code = quantized(Fraction(constants[p]) / scale, qout.qmin, qout.qmax, qout.zero_point)
             codes[p] = code & 255
         s.const('literal', codes.view(np.int8))
         if not identical:
@@ -226,7 +217,7 @@ def match(op, ordinals):
                 while end<len(positions) and positions[end]-positions[end-1]==step:
                     end+=1
                 s.readouts.append(Readout('y',[('raw_i32',factor)],
-                    constant=((128 if q.unsigned else 0)-q.zero_point)*factor,
+                    constant=code_offset(q)*factor,
                     placement=(end-start,1,int(positions[start]),step)))
                 start=end
     proof = dict(method='closed_static_selectors_identical_qparams', inputs=inputs, output=output,

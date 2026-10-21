@@ -6,6 +6,7 @@ an exact rational host combination before the sole quantization. Coefficients
 are never approximated. Sparse maps derive solely from the source IR.
 """
 
+from dataclasses import dataclass
 from fractions import Fraction as Q
 from functools import reduce
 from math import gcd, lcm
@@ -17,6 +18,15 @@ from .exactness import accumulator_bound, require
 from .requant import Readout
 from .stream import Arg
 from .recipes.asm import accumulate_sum
+
+
+@dataclass
+class Src:
+    """A sparse-map input: kernel argument name, shape, code unit (scale) and uint8 storage."""
+    name: str
+    shape: tuple
+    scale: object
+    unsigned: bool = False
 
 
 def _integer_plan(lm, srcs, s_out):
@@ -108,11 +118,7 @@ def kernel(op, lm, srcs, s_out, *, relu=False):
     input_names = {sid: src.name for sid, src in srcs.items()}
     for sid, src in srcs.items():
         if src.unsigned:
-            packed = src.name + "__signed"
-            s._index[packed] = len(s.args)
-            s.args.append(Arg(packed, "i8", tuple(src.shape), "scratch"))
-            s.packs.append((src.name, packed))
-            input_names[sid] = packed
+            input_names[sid] = s.signed_scratch(src.name, tuple(src.shape))
     plan = _integer_plan(lm, srcs, s_out)
     if plan is not None and lm.coef.size:
         factors, weights, seed, residual = plan

@@ -26,6 +26,7 @@ from xdsl.dialects.builtin import DenseIntOrFPElementsAttr, FloatAttr, IntegerAt
 from xdsl.ir import Block, Operation, OpResult, SSAValue
 
 from . import ops
+from .exactness import code_offset
 from .recipes.conv import ConvGeom
 
 
@@ -141,6 +142,43 @@ def exact_widening_source(p):
     return None
 
 
+# tag: (schema kind, storage property, contract side, element types, missing/inverted range is None first)
+_QDQ = {'DQ': ('dequantize', 'input_dtype', 'operand', ('i8', 'i32'), True),
+        'Q': ('quantize', 'output_dtype', 'result', ('i8',), False)}
+
+
+def _qdq_params(op: Operation, tag: str, dtype: str):
+    """(scale, zero point, qmin, qmax, unsigned) of a splat per-tensor Q/DQ; Decline on contradicting provenance."""
+    from .quant_schema import attributes, ratios
+    kind, dtype_key, side, dtypes, range_first = _QDQ[tag]
+    policy = attributes(op, kind)
+    s, zp = splat_value(op.operands[1]), splat_value(op.operands[2])
+    if zp is not None and getattr(op.attributes.get('prov.quant.zero_point_dtype'), 'data', None) == 'uint8':
+        zp = int(zp) & 255
+    if s is None or zp is None or dtype not in dtypes or not math.isfinite(s) or not s > 0:
+        return None
+    if 'prov.quant.scale_numerator' in op.attributes or 'prov.quant.scale_denominator' in op.attributes:
+        pair = ratios(policy)
+        if len(pair) != 1 or pair[0] != Fraction(s):
+            raise Decline(f'source {tag} operands differ from exact scale provenance')
+        s = pair[0]
+    lo, hi = _prop_int(op, "quant_min"), _prop_int(op, "quant_max")
+    if range_first and (lo is None or hi is None or lo > hi):
+        return None
+    for key, expected in [('quant_min', lo), ('quant_max', hi), ('zero_point', zp)]:
+        if key in policy and policy[key].value.data != expected:
+            raise Decline(f'{tag} provenance differs from source parameters: ' + key)
+    if 'granularity' in policy and policy['granularity'].data != 'tensor':
+        raise Decline(f'per-tensor {tag} has inconsistent granularity')
+    declared = getattr(op.properties.get(dtype_key), 'data', None)
+    storage = getattr(op.attributes.get('prov.quant.storage_dtype'), 'data', None) or declared
+    if dtype == 'i8' and storage is not None and storage not in ('int8', 'uint8'):
+        raise Decline(f'unsupported {tag} byte storage dtype')
+    if declared in ('int8', 'uint8') and storage in ('int8', 'uint8') and declared != storage:
+        raise Decline(f'{tag} storage dtype differs from its source {side} contract')
+    return s, zp, lo, hi, dtype == 'i8' and storage == 'uint8'
+
+
 def dequant(v: SSAValue) -> QIn | None:
     p = producer(v)
     widened = exact_widening_source(p)
@@ -148,45 +186,15 @@ def dequant(v: SSAValue) -> QIn | None:
         return dequant(widened)
     if p is None or name_of(p) != "quant_ext.dequantize_per_tensor":
         return None
-    from .quant_schema import attributes
-    policy=attributes(p,"dequantize")
-    if getattr(policy.get("host_only"),"data",None)=="true":
-        raise Decline("host-only source dequantization")
-    s = splat_value(p.operands[1])
-    zp = splat_value(p.operands[2])
-    if zp is not None and getattr(p.attributes.get('prov.quant.zero_point_dtype'),'data',None)=='uint8':
-        zp=int(zp)&255
     src = p.operands[0]
-    if s is None or zp is None or etype(src) not in ("i8", "i32") or not math.isfinite(s) or not s > 0:
+    params = _qdq_params(p, 'DQ', etype(src))
+    if params is None:
         return None
-    if 'prov.quant.scale_numerator' in p.attributes or 'prov.quant.scale_denominator' in p.attributes:
-        from .quant_schema import attributes,ratios
-        attrs=attributes(p,'dequantize')
-        if getattr(attrs.get('host_only'),'data',None)=='true':
-            raise Decline('host-only source dequantization')
-        pair=ratios(attrs)
-        if len(pair)!=1 or pair[0]!=Fraction(s):
-            raise Decline('source DQ operands differ from exact scale provenance')
-        s=pair[0]
-    lo, hi = _prop_int(p, "quant_min"), _prop_int(p, "quant_max")
-    if lo is None or hi is None or lo > hi:
+    s, zp, lo, hi, unsigned = params
+    bounds = (0, 255) if unsigned else (-128, 127)
+    if etype(src) == "i8" and not (bounds[0] <= lo <= hi <= bounds[1] and bounds[0] <= zp <= bounds[1]):
         return None
-    for key,expected in [('quant_min',lo),('quant_max',hi),('zero_point',zp)]:
-        if key in policy and policy[key].value.data!=expected:
-            raise Decline('DQ provenance differs from source parameters: '+key)
-    if 'granularity' in policy and policy['granularity'].data!='tensor':
-        raise Decline('per-tensor DQ has inconsistent granularity')
-    storage=getattr(p.attributes.get('prov.quant.storage_dtype'),'data',None) or getattr(p.properties.get('input_dtype'),'data',None)
-    declared=getattr(p.properties.get('input_dtype'),'data',None)
-    if etype(src) == 'i8' and storage is not None and storage not in ('int8', 'uint8'):
-        raise Decline('unsupported DQ byte storage dtype')
-    if declared in ('int8','uint8') and storage in ('int8','uint8') and declared!=storage:
-        raise Decline('DQ storage dtype differs from its source operand contract')
-    unsigned=etype(src)=='i8' and storage=='uint8'
-    bounds = (0,255) if unsigned else (-128,127)
-    if etype(src)=="i8" and not (bounds[0]<=lo<=hi<=bounds[1] and bounds[0]<=zp<=bounds[1]):
-        return None
-    return QIn(src, float(s), p, etype(src),int(zp),unsigned)
+    return QIn(src, float(s), p, etype(src), int(zp), unsigned)
 
 
 @dataclass(frozen=True)
@@ -207,41 +215,14 @@ def quant_sink(v: SSAValue) -> QOut | None:
     q = us[0]
     if q.operands[0] is not v:
         return None
-    from .quant_schema import attributes
-    policy=attributes(q,"quantize")
-    if getattr(policy.get("host_only"),"data",None)=="true":
-        raise Decline("host-only source quantization")
-    s, zp = splat_value(q.operands[1]), splat_value(q.operands[2])
-    if zp is not None and getattr(q.attributes.get('prov.quant.zero_point_dtype'),'data',None)=='uint8':
-        zp=int(zp)&255
-    if s is None or zp is None or etype(q.results[0]) != "i8" or not math.isfinite(s) or not s > 0:
+    params = _qdq_params(q, 'Q', etype(q.results[0]))
+    if params is None:
         return None
-    if 'prov.quant.scale_numerator' in q.attributes or 'prov.quant.scale_denominator' in q.attributes:
-        from .quant_schema import attributes,ratios
-        attrs=attributes(q,'quantize')
-        if getattr(attrs.get('host_only'),'data',None)=='true':
-            raise Decline('host-only source quantization')
-        pair=ratios(attrs)
-        if len(pair)!=1 or pair[0]!=Fraction(s):
-            raise Decline('source Q operands differ from exact scale provenance')
-        s=pair[0]
-    lo, hi = _prop_int(q, "quant_min"), _prop_int(q, "quant_max")
-    for key,expected in [('quant_min',lo),('quant_max',hi),('zero_point',zp)]:
-        if key in policy and policy[key].value.data!=expected:
-            raise Decline('Q provenance differs from source parameters: '+key)
-    if 'granularity' in policy and policy['granularity'].data!='tensor':
-        raise Decline('per-tensor Q has inconsistent granularity')
-    storage=getattr(q.attributes.get('prov.quant.storage_dtype'),'data',None) or getattr(q.properties.get('output_dtype'),'data',None)
-    declared=getattr(q.properties.get('output_dtype'),'data',None)
-    if storage is not None and storage not in ('int8', 'uint8'):
-        raise Decline('unsupported Q byte storage dtype')
-    if declared in ('int8','uint8') and storage in ('int8','uint8') and declared!=storage:
-        raise Decline('Q storage dtype differs from its source result contract')
-    unsigned=storage=='uint8'
-    bounds=(0,255) if unsigned else (-128,127)
-    if lo is None or hi is None or not bounds[0]<=lo<hi<=bounds[1] or not bounds[0]<=zp<=bounds[1]:
+    s, zp, lo, hi, unsigned = params
+    bounds = (0, 255) if unsigned else (-128, 127)
+    if lo is None or hi is None or not bounds[0] <= lo < hi <= bounds[1] or not bounds[0] <= zp <= bounds[1]:
         return None
-    return QOut(q,q.results[0],float(s),lo,hi,int(zp),unsigned)
+    return QOut(q, q.results[0], float(s), lo, hi, int(zp), unsigned)
 
 
 def single_use(v: SSAValue) -> Operation | None:
@@ -275,118 +256,82 @@ class Body:
     widen: bool = False
 
 
+_NUM = (float, Fraction)
+
+
 def _is_zero(x):
-    return isinstance(x, (float, Fraction)) and x == 0
+    return isinstance(x, _NUM) and x == 0
 
 
-def analyse_body(block: Block, n_in: int, consts: dict[int, float]) -> Body | None:
-    """Symbolic evaluation of an elementwise linalg body (block args 0..n_in-1 are inputs)."""
-    env: dict = {}
-    for i, a in enumerate(block.args[:n_in]):
-        env[a] = Fraction(consts[i]) if i in consts else Lin({i: Fraction(1)}, Fraction(0))
-    relu_of = {}
+def _lin(x):
+    return x if isinstance(x, Lin) else Lin({}, x) if isinstance(x, _NUM) else None
+
+
+def analyse_body(generic: Operation, skip: int | None = None) -> Body | None:
+    """Symbolic evaluation of an elementwise generic's body; splat inputs (except ``skip``) are constants."""
+    n_in = len(generic.operands) - 1
+    consts = {i: c for i, v in enumerate(generic.operands[:n_in]) if i != skip and (c := splat_value(v)) is not None}
+    block = generic.regions[0].blocks[0]
+    env: dict = {a: Fraction(consts[i]) if i in consts else Lin({i: Fraction(1)}, Fraction(0))
+                 for i, a in enumerate(block.args[:n_in])}
     widen = False
     for op in block.ops:
-        nm = op.name
+        nm, r = op.name, None
         if nm == "linalg.yield":
             out = env.get(op.operands[0])
-            if isinstance(out, (float, Fraction)):
-                return Body(Lin({}, out), False, widen)
-            if isinstance(out, Lin):
-                return Body(out, False, widen)
-            if isinstance(out, tuple) and out[0] == "relu":
-                return Body(out[1], True, widen)
-            return None
+            if isinstance(out, tuple):
+                return Body(out[1], True, widen) if out[0] == "relu" else None
+            return None if _lin(out) is None else Body(_lin(out), False, widen)
         vals = [env.get(v) for v in op.operands]
         if nm == "arith.constant":
             c = _scalar_const(op)
-            if c is None:
-                return None
-            env[op.results[0]] = Fraction(c)
-        elif nm == 'arith.extf':
+            r = None if c is None else Fraction(c)
+        elif nm == "arith.extf":
             from .linmap import exact_float_widening
-            if (not isinstance(vals[0], (Lin, float, Fraction))
-                    or not exact_float_widening(str(op.operands[0].type), str(op.results[0].type))):
-                return None
-            env[op.results[0]] = vals[0]
+            if isinstance(vals[0], (Lin, *_NUM)) and exact_float_widening(str(op.operands[0].type), str(op.results[0].type)):
+                r = vals[0]
         elif nm in ("arith.sitofp", "arith.uitofp"):
-            if not isinstance(vals[0], (float, Fraction)):
-                return None
-            env[op.results[0]] = vals[0]
+            r = vals[0] if isinstance(vals[0], _NUM) else None
         elif nm == "arith.extsi":
-            if not (isinstance(vals[0], Lin) and str(op.operands[0].type) == "i8"
-                    and str(op.results[0].type) == "i32"):
-                return None
-            widen = True
-            env[op.results[0]] = vals[0]
+            if isinstance(vals[0], Lin) and str(op.operands[0].type) == "i8" and str(op.results[0].type) == "i32":
+                widen, r = True, vals[0]
+        elif nm == "arith.negf":
+            r = vals[0].scaled(Fraction(-1)) if isinstance(vals[0], Lin) else -vals[0] if isinstance(vals[0], _NUM) else None
+        elif nm == "arith.select":
+            c, t, f = vals
+            if isinstance(c, tuple) and c[0] == "cmp0":
+                zero, kept = (t, f) if c[2] == "lt" else (f, t)
+                r = ("relu", c[1]) if _is_zero(zero) and isinstance(kept, Lin) and kept == c[1] else None
         elif nm in ("arith.addf", "arith.subf"):
             a, b = vals
             k = Fraction(1) if nm == "arith.addf" else Fraction(-1)
-            if isinstance(a, (float, Fraction)) and isinstance(b, (float, Fraction)):
-                env[op.results[0]] = a + k * b
-            else:
-                la = a if isinstance(a, Lin) else Lin({}, a) if isinstance(a, (float, Fraction)) else None
-                lb = b if isinstance(b, Lin) else Lin({}, b) if isinstance(b, (float, Fraction)) else None
-                if la is None or lb is None:
-                    return None
-                env[op.results[0]] = la.plus(lb, k)
+            la, lb = _lin(a), _lin(b)
+            r = a + k * b if isinstance(a, _NUM) and isinstance(b, _NUM) else (
+                None if la is None or lb is None else la.plus(lb, k))
         elif nm == "arith.mulf":
             a, b = vals
-            if isinstance(a, (float, Fraction)) and isinstance(b, Lin):
-                a, b = b, a
-            if isinstance(a, Lin) and isinstance(b, (float, Fraction)):
-                env[op.results[0]] = a.scaled(b)
-            elif isinstance(a, (float, Fraction)) and isinstance(b, (float, Fraction)):
-                env[op.results[0]] = a * b
-            else:
-                return None
+            a, b = (b, a) if isinstance(a, _NUM) and isinstance(b, Lin) else (a, b)
+            r = a.scaled(b) if isinstance(a, Lin) and isinstance(b, _NUM) else (
+                a * b if isinstance(a, _NUM) and isinstance(b, _NUM) else None)
         elif nm == "arith.divf":
             a, b = vals
-            if isinstance(a, Lin) and isinstance(b, (float, Fraction)) and b != 0:
-                env[op.results[0]] = a.scaled(Fraction(1) / b)
-            elif isinstance(a, (float, Fraction)) and isinstance(b, (float, Fraction)) and b != 0:
-                env[op.results[0]] = a / b
-            else:
-                return None
-        elif nm == "arith.negf":
-            if isinstance(vals[0], Lin):
-                env[op.results[0]] = vals[0].scaled(Fraction(-1))
-            elif isinstance(vals[0], (float, Fraction)):
-                env[op.results[0]] = -vals[0]
-            else:
-                return None
+            if isinstance(b, _NUM) and b != 0:
+                r = a.scaled(Fraction(1) / b) if isinstance(a, Lin) else a / b if isinstance(a, _NUM) else None
         elif nm in ("arith.cmpf", "arith.cmpi"):
             pred = op.properties.get("predicate")
             p = int(pred.value.data) if pred is not None else None
             a, b = vals
-            # cmpf: olt=4, ult=12, ogt=2, ugt=10 ; cmpi: slt=2, sgt=4
+            # cmpf: olt=4, ule=12, ogt=2, uge=10; cmpi: slt=2, sgt=4 (at 0 both select the ReLU)
             lt = (nm == "arith.cmpf" and p in (4, 12)) or (nm == "arith.cmpi" and p == 2)
             gt = (nm == "arith.cmpf" and p in (2, 10)) or (nm == "arith.cmpi" and p == 4)
             if isinstance(a, Lin) and _is_zero(b) and (lt or gt):
-                env[op.results[0]] = ("cmp0", a, "lt" if lt else "gt")
-            else:
-                return None
-        elif nm == "arith.select":
-            c, t, f = vals
-            if not (isinstance(c, tuple) and c[0] == "cmp0"):
-                return None
-            x = c[1]
-            if c[2] == "lt" and _is_zero(t) and isinstance(f, Lin) and f == x:
-                env[op.results[0]] = ("relu", x)
-            elif c[2] == "gt" and _is_zero(f) and isinstance(t, Lin) and t == x:
-                env[op.results[0]] = ("relu", x)
-            else:
-                return None
+                r = ("cmp0", a, "lt" if lt else "gt")
         elif nm in ("arith.maximumf", "arith.maxnumf", "arith.maxsi"):
             a, b = vals
-            if isinstance(a, Lin) and _is_zero(b):
-                env[op.results[0]] = ("relu", a)
-            elif isinstance(b, Lin) and _is_zero(a):
-                env[op.results[0]] = ("relu", b)
-            else:
-                return None
-        else:
+            r = ("relu", a) if isinstance(a, Lin) and _is_zero(b) else ("relu", b) if isinstance(b, Lin) and _is_zero(a) else None
+        if r is None:
             return None
+        env[op.results[0]] = r
     return None
 
 
@@ -475,22 +420,6 @@ def _sandwich_out(v: SSAValue):
     return q
 
 
-def _data_inputs(op: Operation, n_in: int):
-    """Split generic inputs into quantized data inputs and splat constants."""
-    consts, data = {}, {}
-    for i, v in enumerate(op.operands[:n_in]):
-        c = splat_value(v)
-        if c is not None:
-            consts[i] = c
-            continue
-        q = dequant(v)
-        if q is not None:
-            data[i] = q
-            continue
-        data[i] = None
-    return consts, data
-
-
 def match_elementwise(op: Operation) -> Match | None:
     if op.name != "linalg.generic":
         return None
@@ -502,8 +431,8 @@ def match_elementwise(op: Operation) -> Match | None:
     if not identity_map(maps[-1]):
         return None
     block = op.regions[0].blocks[0]
-    consts, data = _data_inputs(op, n_in)
-    body = analyse_body(block, n_in, consts)
+    data = {i: dequant(v) for i, v in enumerate(op.operands[:n_in]) if splat_value(v) is None}
+    body = analyse_body(op)
     if body is None:
         return None
     if list(block.args[n_in].uses):
@@ -535,7 +464,7 @@ def match_elementwise(op: Operation) -> Match | None:
         return None
     s_o = qout.scale
     terms = [(i, body.lin.terms[i], data[i]) for i in used]
-    c = body.lin.c + sum(Fraction(w)*Fraction(q.scale)*((128 if q.unsigned else 0)-q.zero_point) for _,w,q in terms)
+    c = body.lin.c + sum(Fraction(w)*Fraction(q.scale)*code_offset(q) for _,w,q in terms)
     consumed = [op, qout.op] + [t[2].dq for t in terms]
     if len(terms) == 0:
         raise Decline("constant elementwise result")
@@ -550,8 +479,7 @@ def match_elementwise(op: Operation) -> Match | None:
                 aten = "aten.neg.default" if w == -1.0 else "aten.mul.Scalar"
                 k = ops.scale_map(aten, oshape, w, s_x=q.scale, s_out=s_o)
         elif c == 0 and body.relu:
-            if w <= 0:
-                pass # ReLU is evaluated exactly in the host epilogue
+            # Any sign of w is exact: the ReLU is evaluated in the host epilogue.
             aten, k = "aten.relu.default", ops.relu(oshape, s_x=Fraction(w) * Fraction(q.scale), s_out=s_o)
         else:
             aten = "aten.add.Scalar" if c > 0 else "aten.sub.Scalar"
@@ -606,9 +534,7 @@ def _scaled_dequant(x: SSAValue):
         p = producer(x)
         if p is None or p.name != "linalg.generic" or any(i != "parallel" for i in iterators(p)):
             return None, k, ops_
-        n_in = len(p.operands) - 1
-        consts = {i: c for i, v in enumerate(p.operands[:n_in]) if (c := splat_value(v)) is not None}
-        body = analyse_body(p.regions[0].blocks[0], n_in, consts)
+        body = analyse_body(p)
         maps = generic_maps(p)
         if body is None or body.relu or body.lin.c or len(body.lin.terms) != 1:
             return None, k, ops_
@@ -655,17 +581,8 @@ def follow_chain(v: SSAValue) -> Chain:
         pos = [i for i, x in enumerate(u.operands[:n_in]) if x is ch.final]
         if len(pos) != 1 or not identity_map(maps[pos[0]]) or not identity_map(maps[-1]):
             raise Decline("epilogue does not map the value elementwise")
-        consts = {}
-        others = {}
-        for i, x in enumerate(u.operands[:n_in]):
-            if i == pos[0]:
-                continue
-            c = splat_value(x)
-            if c is not None:
-                consts[i] = c
-            else:
-                others[i] = x
-        body = analyse_body(u.regions[0].blocks[0], n_in, consts)
+        others = {i: x for i, x in enumerate(u.operands[:n_in]) if i != pos[0] and splat_value(x) is None}
+        body = analyse_body(u, skip=pos[0])
         if body is None or set(body.lin.terms) - {pos[0], *others}:
             raise Decline("epilogue body is not affine")
         k = body.lin.terms.get(pos[0], 0.0)
@@ -684,16 +601,12 @@ def follow_chain(v: SSAValue) -> Chain:
                 raise Decline("bias is neither dequantized nor a dense constant")
             ch.bias = (src, body.lin.terms[i] * k_b, maps[i])
             ch.ops.extend(extra)
-        if ch.bias is not None and k != 1.0 and others:
-            # a later scale also scales the bias term
-            src, wb, m = ch.bias
-            ch.bias = (src, wb, m)
         ch.relu = body.relu
         ch.ops.append(u)
         ch.final = u.results[0]
 
 
-def _bias_operand(ch: Chain, s_acc: float, n: int, broadcast_dim_ok, full_ok=None):
+def _bias_operand(ch: Chain, n: int, broadcast_dim_ok, full_ok=None):
     """('arg', QIn, repeat, full) for a runtime int32 bias whose weight is a small positive integer
     in accumulator units, ('const', int32 array, 1, full) for a compile-time bias, or None."""
     if ch.bias is None:
@@ -733,6 +646,14 @@ def _host_bias(kernel, bias, output_scale, convolution=False):
 
 
 
+def _closed_mac(block: Block) -> bool:
+    """The three-op body acc + a*b reads exactly the two inputs and the accumulator, and yields the sum."""
+    multiply, addition, yielded = list(block.ops)
+    return (set(multiply.operands) == set(block.args[:2])
+            and set(addition.operands) == {multiply.results[0], block.args[2]}
+            and list(yielded.operands) == [addition.results[0]])
+
+
 def match_contraction(op: Operation) -> Match | None:
     """mm / bmm / addmm: f32 matmul of two dequantized int8 tensors with an affine epilogue."""
     batched = False
@@ -752,12 +673,8 @@ def match_contraction(op: Operation) -> Match | None:
         if names not in (["arith.mulf", "arith.addf", "linalg.yield"], ["arith.extsi", "arith.extsi", "arith.muli",
                                                                          "arith.addi", "linalg.yield"]):
             return None
-        block = op.regions[0].blocks[0]
         if names[0] == "arith.mulf":
-            multiply, addition, yielded = list(block.ops)
-            if not (set(multiply.operands) == set(block.args[:2])
-                    and set(addition.operands) == {multiply.results[0], block.args[2]}
-                    and list(yielded.operands) == [addition.results[0]]):
+            if not _closed_mac(op.regions[0].blocks[0]):
                 return None
         else:
             from ..contraction_patterns import _canonical_body
@@ -779,38 +696,31 @@ def match_contraction(op: Operation) -> Match | None:
     if etype(a) == "i8" and etype(b) == "i8" and etype(op.results[0]) == "i32":
         if any(key.startswith('prov.quant.') for key in op.attributes):
             from .quant_schema import attributes
-            attrs=attributes(op,'contraction')
-            if getattr(attrs.get('host_only'),'data',None)=='true':
-                raise Decline('host-only source integer contraction')
+            attributes(op,'contraction')  # validates the schema, including host_only
         k = ops.matmul("aten.bmm.default" if batched else "aten.mm.default", M, K, N, batch=Bn)
         return Match(k.op, op, [op], [("a", a), ("b", b)], ("out", op.results[0]), k)
     qa, qb = dequant(a), dequant(b)
     if qa is None or qb is None or qa.dtype != "i8" or qb.dtype != "i8":
         return None
-    if _is_conv_cols(b) or _im2col_rows(a) is not None:
+    if _im2col(b) is not None or _im2col(a, 7) is not None:
         return None           # the convolution matchers own im2col operands
     ch = follow_chain(op.results[0])
     if ch.perm is not None:
         raise Decline("contraction result is transposed")
     q = _sandwich_out(ch.final)
-    s_acc = Fraction(qa.scale) * Fraction(qb.scale)
-    out_shape = shape(q.value)
-    bias = _bias_operand(ch, s_acc, N, lambda m: trailing_block(m) == m.num_dims - 1,
+    bias = _bias_operand(ch, N, lambda m: trailing_block(m) == m.num_dims - 1,
                          full_ok=(lambda m: identity_map(m)) if not batched else None)
     if ch.c:
         raise Decline("constant epilogue offset")
     aten = "aten.bmm.default" if batched else ("aten.addmm.default" if bias else "aten.mm.default")
-    k = ops.matmul(aten, M, K, N, batch=Bn, s_a=qa.scale, s_b=qb.scale, s_out=q.scale, alpha=ch.w,
-                   bias=False, relu=ch.relu,
-                   bias_const=None,
-                   bias_rows=False)
+    k = ops.matmul(aten, M, K, N, batch=Bn, s_a=qa.scale, s_b=qb.scale, s_out=q.scale, alpha=ch.w, relu=ch.relu)
     _host_bias(k,bias,q.scale)
     ops.contraction_zero_points(k,qa,qb,M,K,N,Bn)
     operands = [("a", qa.value), ("b", qb.value)]
     if bias and bias[0] == "arg":
         operands.append(("bias", bias[1].value))
     consumed = [op, *ch.ops, q.op, qa.dq, qb.dq] + ([bias[1].dq] if bias and bias[0] == "arg" else [])
-    return Match(aten, ch.final.owner if False else q.op, consumed, operands, ("out", q.value), k,
+    return Match(aten, q.op, consumed, operands, ("out", q.value), k,
                  numeric=dict(s_a=qa.scale, s_b=qb.scale, s_out=q.scale, alpha=ch.w, relu=ch.relu))
 
 
@@ -828,7 +738,8 @@ def _through_reshapes(v: SSAValue) -> SSAValue:
         v = p.operands[0]
 
 
-def _im2col(v: SSAValue):
+def _im2col(v: SSAValue, num_dims: int = 6):
+    """The pure im2col generic behind reshapes: 6 dims for the columns form, 7 for the rows form."""
     p = producer(_through_reshapes(v))
     if p is None or p.name != "linalg.generic" or any(i != "parallel" for i in iterators(p)):
         return None
@@ -837,34 +748,34 @@ def _im2col(v: SSAValue):
     if p.regions[0].blocks[0].ops.first.operands[0] is not p.regions[0].blocks[0].args[0]:
         return None
     maps = generic_maps(p)
-    if not identity_map(maps[1]) or len(maps[0].results) != 4 or maps[0].num_dims != 6:
+    if not identity_map(maps[1]) or len(maps[0].results) != 4 or maps[0].num_dims != num_dims:
         return None
     return p
 
 
-def _is_conv_cols(v: SSAValue) -> bool:
-    return _im2col(v) is not None
-
-
-def _im2col_rows(v: SSAValue):
-    p = producer(_through_reshapes(v))
-    if p is None or p.name != "linalg.generic" or any(i != "parallel" for i in iterators(p)):
-        return None
-    if len(p.operands) != 2 or [o.name for o in p.regions[0].blocks[0].ops] != ["linalg.yield"]:
-        return None
-    if p.regions[0].blocks[0].ops.first.operands[0] is not p.regions[0].blocks[0].args[0]:
-        return None
-    maps = generic_maps(p)
-    if not identity_map(maps[1]) or len(maps[0].results) != 4 or maps[0].num_dims != 7:
-        return None
-    return p
+def _nchw_convolution(g, ch, q, qx, qw, bias_ok, head, tail=()):
+    """Kernel, host bias and Match of a proven im2col convolution; consumed = head, epilogue, Q/DQ, tail, bias DQ."""
+    bias = _bias_operand(ch, g.cout, bias_ok)
+    if ch.c:
+        raise Decline("constant epilogue offset")
+    k = ops.convolution_nchw(g, s_x=qx.scale, s_w=qw.scale, s_out=q.scale, alpha=ch.w, relu=ch.relu,
+                             constants=_literal_codes([("x",qx),("w",qw)]))
+    _host_bias(k,bias,q.scale,convolution=True)
+    _pack_inputs(k,[("x",qx),("w",qw)])
+    ops.convolution_zero_points(k,("x",qx),("w",qw),g)
+    runtime_bias = bias is not None and bias[0] == "arg"
+    operands = [("x", qx.value), ("w", qw.value)] + ([("bias", bias[1].value)] if runtime_bias else [])
+    consumed = [*head, *ch.ops, q.op, qx.dq, qw.dq, *tail] + ([bias[1].dq] if runtime_bias else [])
+    return Match("aten.convolution.default", q.op, consumed, operands, ("y", q.value), k,
+                 layout=dict(source="NCHW,OIHW", device="NHWC,HWIO", transposes="on-device"),
+                 numeric=dict(s_x=qx.scale, s_w=qw.scale, s_out=q.scale, geometry=g.__dict__))
 
 
 def match_convolution_rows(op: Operation) -> Match | None:
     """Weight-RHS rows form: im2col rows [N*OH*OW, G*C*KH*KW] x W^T -> [pixels, F], bias row, NCHW view."""
     if op.name != "linalg.matmul" or len(op.operands) != 3:
         return None
-    im = _im2col_rows(op.operands[0])
+    im = _im2col(op.operands[0], 7)
     if im is None or splat_value(op.operands[2]) != 0.0:
         return None
     co = map_coeffs(generic_maps(im)[0])
@@ -895,24 +806,8 @@ def match_convolution_rows(op: Operation) -> Match | None:
     q = _sandwich_out(ch.final)
     if ch.perm != [0, 3, 1, 2] or shape(q.value) != (N, F, OH, OW):
         raise Decline("convolution result is not viewed NCHW")
-    s_acc = Fraction(qx.scale) * Fraction(qw.scale)
-    bias = _bias_operand(ch, s_acc, F, lambda m: trailing_block(m) == m.num_dims - 1)
-    if ch.c:
-        raise Decline("constant epilogue offset")
-    k = ops.convolution_nchw(g, s_x=qx.scale, s_w=qw.scale, s_out=q.scale, alpha=ch.w, bias=False,
-                             relu=ch.relu, bias_const=None,
-                             constants=_literal_codes([("x",qx),("w",qw)]))
-    _host_bias(k,bias,q.scale,convolution=True)
-    _pack_inputs(k,[("x",qx),("w",qw)])
-    ops.convolution_zero_points(k,("x",qx),("w",qw),g)
-    operands = [("x", qx.value), ("w", qw.value)]
-    if bias and bias[0] == "arg":
-        operands.append(("bias", bias[1].value))
-    consumed = [op, im, tr, *ch.ops, q.op, qx.dq, qw.dq] + ([pad_op] if pad_op else []) + \
-        ([bias[1].dq] if bias and bias[0] == "arg" else [])
-    return Match("aten.convolution.default", q.op, consumed, operands, ("y", q.value), k,
-                 layout=dict(source="NCHW,OIHW", device="NHWC,HWIO", transposes="on-device"),
-                 numeric=dict(s_x=qx.scale, s_w=qw.scale, s_out=q.scale, geometry=g.__dict__))
+    return _nchw_convolution(g, ch, q, qx, qw, lambda m: trailing_block(m) == m.num_dims - 1,
+                             [op, im, tr], [pad_op] if pad_op else [])
 
 
 def match_convolution(op: Operation) -> Match | None:
@@ -968,23 +863,7 @@ def match_convolution(op: Operation) -> Match | None:
     q = _sandwich_out(ch.final)
     if shape(q.value) != (N, F, OH, OW):
         raise Decline("convolution result is not NCHW")
-    s_acc = Fraction(qx.scale) * Fraction(qw.scale)
-    bias = _bias_operand(ch, s_acc, F, lambda m: map_coeffs(m) == [[0, 1, 0, 0]])
-    if ch.c:
-        raise Decline("constant epilogue offset")
-    k = ops.convolution_nchw(g, s_x=qx.scale, s_w=qw.scale, s_out=q.scale, alpha=ch.w, bias=False,
-                             relu=ch.relu, bias_const=None,
-                             constants=_literal_codes([("x",qx),("w",qw)]))
-    _host_bias(k,bias,q.scale,convolution=True)
-    _pack_inputs(k,[("x",qx),("w",qw)])
-    ops.convolution_zero_points(k,("x",qx),("w",qw),g)
-    operands = [("x", qx.value), ("w", qw.value)]
-    if bias and bias[0] == "arg":
-        operands.append(("bias", bias[1].value))
-    consumed += [*ch.ops, q.op, qx.dq, qw.dq] + ([bias[1].dq] if bias and bias[0] == "arg" else [])
-    return Match("aten.convolution.default", q.op, consumed, operands, ("y", q.value), k,
-                 layout=dict(source="NCHW,OIHW", device="NHWC,HWIO", transposes="on-device"),
-                 numeric=dict(s_x=qx.scale, s_w=qw.scale, s_out=q.scale, geometry=g.__dict__))
+    return _nchw_convolution(g, ch, q, qx, qw, lambda m: map_coeffs(m) == [[0, 1, 0, 0]], consumed)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1021,7 +900,6 @@ def match_mean(op: Operation) -> Match | None:
         raise Decline(str(exc))
     if int(np.prod(k.args[-1].shape)) != int(np.prod(shape(q.value))):
         raise Decline("reduction output view")
-    k.args[-1]
     return Match(aten, q.op, [op, *ch.ops, q.op, qx.dq], [("x", qx.value)], ("y", q.value), k,
                  numeric=dict(s_x=qx.scale, s_out=q.scale, dims=dims, w=ch.w))
 
@@ -1063,11 +941,7 @@ def match_conv_wgrad(op: Operation) -> Match | None:
     cx,cg,co=(map_coeffs(m,bounds) for m in maps)
     if cx is None or cg is None or co != [[1 if j == i else 0 for j in range(7)] for i in range(4)]:
         raise Decline("weight-gradient maps")
-    block=op.regions[0].blocks[0]
-    multiply,addition,yielded=list(block.ops)
-    if not (set(multiply.operands)==set(block.args[:2]) and
-            set(addition.operands)=={multiply.results[0],block.args[2]} and
-            list(yielded.operands)==[addition.results[0]]):
+    if not _closed_mac(op.regions[0].blocks[0]):
         raise Decline('weight-gradient body is not a closed MAC')
     # x: (d4, d1, d5*sh + d2*dh, d6*sw + d3*dw); grad: (d4, d0, d5, d6)
     if cg != [[0, 0, 0, 0, 1, 0, 0], [1, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 1, 0], [0, 0, 0, 0, 0, 0, 1]]:
@@ -1132,6 +1006,7 @@ def _per_tap_contraction(root: SSAValue, qg: QIn, qw: QIn):
 
 def _conv_input_two_stage(op, q0, root, qg, qw):
     from . import linmap
+    from .conv_wgrad import axis_geometry
     t = _per_tap_contraction(root, qg, qw)
     if t is None:
         raise Decline("grad_input region too large and not a per-tap contraction")
@@ -1148,11 +1023,7 @@ def _conv_input_two_stage(op, q0, root, qg, qw):
     if (wmap != [e(1), e(7), e(2), e(3), e(4)] or gmap != [e(0), e(1), e(7), e(5), e(6)]
             or cos[2] != [e(d) for d in range(7)]):
         raise Decline("per-tap contraction maps")
-    block = t.regions[0].blocks[0]
-    multiply,addition,yielded = list(block.ops)
-    if not (set(multiply.operands)==set(block.args[:2]) and
-            set(addition.operands)=={multiply.results[0],block.args[2]} and
-            list(yielded.operands)==[addition.results[0]]):
+    if not _closed_mac(t.regions[0].blocks[0]):
         raise Decline('per-tap contraction body is not closed MAC')
     tshape = shape(t.results[0])
     if tshape != (N, 1, C, KH, KW, OH, OW):
@@ -1168,30 +1039,9 @@ def _conv_input_two_stage(op, q0, root, qg, qw):
     on, oc, oy, ox = np.unravel_index(lm.out, (N, C, H, W))
     if not (np.array_equal(on, n_) and np.array_equal(oc, c_)):
         raise Decline("scatter mixes channels")
-    def axis_geometry(position, tap, output):
-        # Solve the exact affine identity output = stride*position +
-        # dilation*tap - padding. Rank-deficient axes get unit defaults.
-        rows = []
-        for a,b,c in sorted(set(zip(position.tolist(),tap.tolist(),output.tolist()))):
-            row = [Fraction(a),Fraction(b),Fraction(1),Fraction(c)]
-            for pivot,prior in rows:
-                factor = row[pivot]
-                row = [x-factor*y for x,y in zip(row,prior)]
-            pivot = next((j for j in range(3) if row[j]),None)
-            if pivot is None:
-                if row[3]: raise Decline('non-affine transposed convolution scatter')
-                continue
-            row = [x/row[pivot] for x in row]
-            rows.append((pivot,row)); rows.sort()
-        answer = [Fraction(1),Fraction(1),Fraction(0)]
-        for pivot,row in reversed(rows):
-            answer[pivot] = row[3]-sum(row[j]*answer[j] for j in range(pivot+1,3))
-        if any(v.denominator != 1 for v in answer):
-            raise Decline('noninteger transposed convolution geometry')
-        stride,dilation,offset = map(int,answer)
-        return stride,dilation,-offset
-    sh,dh,ph = axis_geometry(oh_,kh_,oy)
-    sw,dw,pw = axis_geometry(ow_,kw_,ox)
+    scatter = ('transposed convolution scatter', 'transposed convolution geometry')
+    sh,dh,ph = axis_geometry(oh_,kh_,oy,Decline,scatter)
+    sw,dw,pw = axis_geometry(ow_,kw_,ox,Decline,scatter)
     found = ConvGeom(N,H,W,C,F,KH,KW,sh,sw,ph,pw,dh,dw,1)
     found.validate()
     if (found.oh,found.ow) != (OH,OW):
@@ -1202,8 +1052,6 @@ def _conv_input_two_stage(op, q0, root, qg, qw):
     pairs = np.stack((lm.out,lm.idx),axis=1)
     if expected != lm.out.size or len(np.unique(pairs,axis=0)) != expected:
         raise Decline('transposed scatter does not cover each contribution exactly once')
-    if found is None:
-        raise Decline("scatter is not a transposed convolution of a square geometry")
     k = ops.conv_backward_input(found, s_g=qg.scale, s_w=qw.scale, s_out=q0.scale,
                                 constants=_literal_codes([("g",qg),("w",qw)]))
     _pack_inputs(k,[("g",qg),("w",qw)])
@@ -1233,64 +1081,48 @@ def match_conv_input(op):
 # Movement
 # ---------------------------------------------------------------------------------------------
 
-def _q_or_int(v: SSAValue):
-    """A movement operand: dequantized int8 (scale) or a plain int8 tensor (scale None)."""
-    q = dequant(v)
-    if q is not None and q.dtype == "i8":
-        return q
-    if etype(v) == "i8":
-        return QIn(v, 1.0, None, "i8")
-    return None
-
-
-def _movement_out(op: Operation, ins: list[QIn]):
-    """(output value, output scale, consumed quantize op or None)."""
+def _movement_io(op: Operation, values):
+    """Movement operands (dequantized int8 or plain int8), the output value and scale, and the
+    Q/DQ ops consumed with ``op``; None unless all are int8 codes or all are dequantized."""
+    qs = []
+    for v in values:
+        q = dequant(v)
+        qs.append(q if q is not None and q.dtype == "i8" else QIn(v, 1.0, None, "i8") if etype(v) == "i8" else None)
+    if any(q is None for q in qs):
+        return None
     res = op.results[0]
-    if all(q.dq is None for q in ins) and etype(res) == "i8":
-        return res, 1.0, None
-    if any(q.dq is None for q in ins) or etype(res) not in ('f16', 'bf16', 'f32', 'f64'):
+    if all(q.dq is None for q in qs) and etype(res) == "i8":
+        return qs, res, 1.0, []
+    if any(q.dq is None for q in qs) or etype(res) not in ('f16', 'bf16', 'f32', 'f64'):
         return None
     qo = quant_sink(res)
-    if qo is None:
-        return None
-    return qo.value, qo.scale, qo.op
+    return None if qo is None else (qs, qo.value, qo.scale, [qo.op] + [q.dq for q in qs])
 
 
 def match_movement(op: Operation) -> Match | None:
     nm = op.name
     if nm == "linalg.transpose":
-        q = _q_or_int(op.operands[0])
-        if q is None:
+        if (io := _movement_io(op, op.operands[:1])) is None:
             return None
-        out = _movement_out(op, [q])
-        if out is None:
-            return None
+        (q,), y, s_out, qdq = io
         perm = [int(p) for p in op.properties["permutation"].iter_values()]
-        k = ops.permute(shape(q.value), perm, s_x=q.scale, s_out=out[1])
-        return Match("aten.permute.default", op, [op] + ([out[2], q.dq] if out[2] else []), [("x", q.value)],
-                     ("y", out[0]), k)
+        k = ops.permute(shape(q.value), perm, s_x=q.scale, s_out=s_out)
+        return Match("aten.permute.default", op, [op, *qdq], [("x", q.value)], ("y", y), k)
     if nm == "tensor.cast" and shape(op.operands[0]) == shape(op.results[0]) and shape(op.results[0]) is not None:
         # a no-op cast materialized between DQ and Q (e.g. constant_pad_nd with zero pads): a copy
-        q = _q_or_int(op.operands[0])
-        if q is None:
+        if (io := _movement_io(op, op.operands[:1])) is None:
             return None
-        out = _movement_out(op, [q])
-        if out is None:
-            return None
-        k = ops.clone(shape(q.value), s_x=q.scale, s_out=out[1])
-        return Match("aten.clone.default", op, [op] + ([out[2], q.dq] if out[2] else []), [("x", q.value)],
-                     ("y", out[0]), k, numeric=dict(form="identity cast"))
+        (q,), y, s_out, qdq = io
+        k = ops.clone(shape(q.value), s_x=q.scale, s_out=s_out)
+        return Match("aten.clone.default", op, [op, *qdq], [("x", q.value)], ("y", y), k,
+                     numeric=dict(form="identity cast"))
     if nm == "tensor.concat":
-        qs = [_q_or_int(v) for v in op.operands]
-        if any(q is None for q in qs):
+        if (io := _movement_io(op, op.operands)) is None:
             return None
-        out = _movement_out(op, qs)
-        if out is None:
-            return None
+        qs, y, s_out, qdq = io
         dim = int(op.properties["dim"].value.data)
-        k = ops.cat([shape(q.value) for q in qs], dim, s_in=[q.scale for q in qs], s_out=out[1])
-        cons = [op] + ([out[2]] + [q.dq for q in qs] if out[2] else [])
-        return Match("aten.cat.default", op, cons, [(f"x{i}", q.value) for i, q in enumerate(qs)], ("y", out[0]), k)
+        k = ops.cat([shape(q.value) for q in qs], dim, s_in=[q.scale for q in qs], s_out=s_out)
+        return Match("aten.cat.default", op, [op, *qdq], [(f"x{i}", q.value) for i, q in enumerate(qs)], ("y", y), k)
     if nm == "tensor.insert_slice":
         src, dest = op.operands[0], op.operands[1]
         offs = list(op.properties["static_offsets"].iter_values())
@@ -1313,41 +1145,31 @@ def match_movement(op: Operation) -> Match | None:
                 lo_crop = list(crop.properties["static_offsets"].iter_values())
                 base = crop.operands[0]
                 cons.append(crop)
-            q = _q_or_int(base)
-            if q is None:
+            if (io := _movement_io(op, [base])) is None:
                 return None
-            out = _movement_out(op, [q])
-            if out is None:
-                return None
+            (q,), y, s_out, qdq = io
             xs, os_ = shape(base), shape(op.results[0])
             pad = []
             for d in reversed(range(len(xs))):
                 lo = offs[d] - lo_crop[d]
                 hi = os_[d] - xs[d] - lo
                 pad += [lo, hi]
-            val = value if q.dq is not None else value
-            k = ops.constant_pad_nd(xs, pad, val, s_x=q.scale, s_out=out[1])
-            if out[2]:
-                cons += [out[2], q.dq]
-            return Match("aten.constant_pad_nd.default", op, cons, [("x", q.value)], ("y", out[0]), k,
+            k = ops.constant_pad_nd(xs, pad, value, s_x=q.scale, s_out=s_out)
+            return Match("aten.constant_pad_nd.default", op, cons + qdq, [("x", q.value)], ("y", y), k,
                          numeric=dict(value=value, pad=pad))
         # slice_scatter: src into a data tensor along one strided dim
-        qd, qs_ = _q_or_int(dest), _q_or_int(src)
-        if qd is None or qs_ is None:
+        if (io := _movement_io(op, [dest, src])) is None:
             return None
-        out = _movement_out(op, [qd, qs_])
-        if out is None:
-            return None
+        (qd, qs_), y, s_out, qdq = io
         dshape = shape(dest)
         diff = [d for d in range(len(dshape)) if sizes[d] != dshape[d] or offs[d] != 0 or strides_[d] != 1]
         if len(diff) > 1:
             raise Decline("multi-dimensional scatter")
         d = diff[0] if diff else 0
         k = ops.slice_scatter(dshape, shape(src), d, offs[d], offs[d] + (sizes[d] - 1) * strides_[d] + 1,
-                              strides_[d], s_self=qd.scale, s_src=qs_.scale, s_out=out[1])
-        cons = [op] + ([out[2], qd.dq, qs_.dq] if out[2] else [])
-        return Match("aten.slice_scatter.default", op, cons, [("self", qd.value), ("src", qs_.value)],
-                     ("y", out[0]), k)
+                              strides_[d], s_self=qd.scale, s_src=qs_.scale, s_out=s_out)
+        return Match("aten.slice_scatter.default", op, [op, *qdq], [("self", qd.value), ("src", qs_.value)],
+                     ("y", y), k)
     if nm == "tensor.splat":
         value = _scalar_const(producer(op.operands[0]))
         if value is None:
@@ -1379,7 +1201,7 @@ def _region_closed(ops_, root_users) -> bool:
 
 def match_linear(op: Operation) -> Match | None:
     """A region linear in its quantized (or plain int8) inputs, exactly extracted (``linmap``)."""
-    from . import linmap, linmatch
+    from . import exact_linear, linmap
     nm = name_of(op)
     if nm == "quant_ext.quantize_per_tensor":
         q = quant_sink(op.operands[0])
@@ -1399,7 +1221,7 @@ def match_linear(op: Operation) -> Match | None:
         return None
     if math.prod(shape(root)) > 1 << 16:
         raise Decline('interpreted linear region exceeds bounded compiler capacity; use a structural schedule')
-    srcs: dict[int, linmatch.Src] = {}
+    srcs: dict[int, exact_linear.Src] = {}
     by_value: dict = {}
 
     def leaf(v):
@@ -1416,8 +1238,8 @@ def match_linear(op: Operation) -> Match | None:
         if src not in by_value:
             k = len(by_value)
             by_value[src] = (k, dq.dq if not integer else None)
-            srcs[k] = linmatch.Src(f"x{k}", shape(src), scale, dq.unsigned if not integer else False)
-        return by_value[src][0], Fraction(scale), Fraction(scale)*((128 if dq.unsigned else 0)-dq.zero_point) if not integer else Fraction(0)
+            srcs[k] = exact_linear.Src(f"x{k}", shape(src), scale, dq.unsigned if not integer else False)
+        return by_value[src][0], Fraction(scale), Fraction(scale)*code_offset(dq) if not integer else Fraction(0)
 
     try:
         lm, region = linmap.extract(root, leaf)
@@ -1427,7 +1249,7 @@ def match_linear(op: Operation) -> Match | None:
         return None
     if not _region_closed(region, {op} | set(users(out_val))):
         raise Decline("region values escape the region")
-    kernel = linmatch.kernel_for("linear_region", lm, srcs, s_out)
+    kernel = exact_linear.kernel("linear_region", lm, srcs, s_out)
     operands = [(srcs[k].name, v) for v, (k, _) in sorted(by_value.items(), key=lambda kv: kv[1][0])]
     consumed = list(region) + ([op] if not integer else []) + [d for _, (k, d) in by_value.items() if d is not None]
     return Match("linear_region", op if not integer else producer(root), consumed, operands, ("y", out_val), kernel,
@@ -1454,7 +1276,6 @@ def _literal_codes(inputs):
 
 
 def _pack_inputs(kernel, inputs):
-    from .stream import Arg,Ins
     s=kernel.stream
     for name,q in inputs:
         if name in s.consts:
@@ -1467,11 +1288,8 @@ def _pack_inputs(kernel, inputs):
                 source_quant_attributes={key:str(value) for key,value in q.dq.attributes.items()
                                          if key.startswith('prov.quant.')})
             continue
-        if not q.unsigned: continue
-        old=s._index[name]; packed=name+'__signed'; new=len(s.args)
-        s.args.append(Arg(packed,'i8',shape(q.value),'scratch'));s._index[packed]=new
-        s.packs.append((name,packed))
-        s.ins=[Ins(i.kind,i.attrs,new if i.arg==old else i.arg,i.off) for i in s.ins]
+        if q.unsigned:
+            s.retarget_signed(name,shape(q.value))
 
 
 def _configure_quant(match):

@@ -12,14 +12,13 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from .exactness import rational as Q, require, accumulator_bound
-from .numerics import code, parts127
-from .recipes import elementwise as ew
+from .exactness import rational as Q, require, accumulator_bound, code_offset
+from .numerics import code, parts127  # noqa: F401  (iface reads ops.parts127)
 from .recipes import movement as mv
 from .recipes import reduce as rd
 from .recipes.conv import ConvGeom, conv2d
 from .recipes.gemm import blocked_matmul
-from .stream import ACC_BIT, FULL_BIT, Arg, Stream
+from .stream import ACC_BIT, FULL_BIT, Arg, Ins, Stream
 
 
 @dataclass
@@ -171,39 +170,27 @@ def convolution(g: ConvGeom, *, s_x: float = 1.0, s_w: float = 1.0, s_out: float
 
 
 def convolution_nchw(g: ConvGeom, *, s_x: float, s_w: float, s_out: float, alpha: float = 1.0,
-                     bias: bool = False, relu: bool = False, bias_const: np.ndarray | None = None,
-                     constants=None) -> Kernel:
+                     relu: bool = False, constants=None) -> Kernel:
     """The source layout (NCHW x OIHW -> NCHW) with on-device transposes around the channels-last
     convolution: x and w are transposed into caller-provided scratch, fenced (DRAM RAW), convolved,
     fenced, and the NHWC result transposed into y.  Merlin's layout propagation can bind the
     channels-last kernel (``convolution``) instead and drop the transposes."""
     g.validate()
-    require(not bias or bias_const is not None, "runtime convolution seed has no nonoverflow range proof")
     bound = g.kh * g.kw * g.cin * 16384
-    if bias:
-        bound += int(np.max(np.abs(np.asarray(bias_const, dtype=np.int64))))
     accumulator_bound(bound)
     if g.groups != 1:
         raise ValueError("grouped convolution needs the channels-last kernel")
-    args = [Arg("x", "i8", (g.n, g.cin, g.h, g.w), "input"), Arg("w", "i8", (g.cout, g.cin, g.kh, g.kw), "input")]
-    if bias and bias_const is None:
-        args.append(Arg("bias", "i32", (g.cout,), "input"))
-    args += [Arg("y", "i8", (g.n, g.cout, g.oh, g.ow), "output"),
+    args = [Arg("x", "i8", (g.n, g.cin, g.h, g.w), "input"), Arg("w", "i8", (g.cout, g.cin, g.kh, g.kw), "input"),
+             Arg("y", "i8", (g.n, g.cout, g.oh, g.ow), "output"),
              Arg("ws_x", "i8", (g.n, g.h, g.w, g.cin), "scratch"),
              Arg("ws_w", "i8", (g.kh, g.kw, g.cin, g.cout), "scratch"),
              Arg("ws_y", "i32", (g.n, g.oh, g.ow, g.cout), "scratch")]
     s = _begin(args,constants)
-    bname = None
-    if bias:
-        bname = "bias"
-        if bias_const is not None:
-            bname = "bias_c"
-            s.const(bname, np.asarray(bias_const, np.int32).reshape(g.cout))
     _permute_into(s, "x", [g.n, g.cin, g.h, g.w], "ws_x", [0, 2, 3, 1])
     _permute_into(s, "w", [g.cout, g.cin, g.kh, g.kw], "ws_w", [2, 3, 1, 0])
     s.fence()
     scale = Q(alpha) * Q(s_x) * Q(s_w) / Q(s_out)
-    _conv_body(s, g, "ws_x", "ws_w", "ws_y", bname, 1.0, False, True)
+    _conv_body(s, g, "ws_x", "ws_w", "ws_y", None, 1.0, False, True)
     from .requant import Readout
     s.readouts.append(Readout("y",[("ws_y",scale)],relu=relu,
         permutations={"ws_y":((g.n,g.oh,g.ow,g.cout),(0,3,1,2))}))
@@ -257,8 +244,7 @@ def conv_backward_weight(g, *, s_g, s_x, s_out, constants=None):
 
 def _dense_linear(op, out_shape, inputs, constant=0, relu=False, *, code_units=None):
     from .linmap import LinearMap
-    from .linmatch import Src
-    from .exact_linear import kernel
+    from .exact_linear import Src, kernel
     n = _numel(out_shape)
     require(n <= 1 << 16, 'dense arithmetic map exceeds bounded compiler capacity; use a structural schedule')
     outs, ids, indices, coefficients, srcs = [], [], [], [], {}
@@ -437,21 +423,9 @@ def contraction_zero_points(kernel, qa, qb, M, K, N, batch=0):
     q-z = (q-128)+(128-z) for uint8; signed int8 needs only -z.
     No early byte saturation or float conversion participates in the folding.
     """
-    from dataclasses import replace
-    from .stream import Ins
     s=kernel.stream
-    names=['a','b']
-    for pos,q in enumerate((qa,qb)):
-        if not q.unsigned: continue
-        source=names[pos]; packed=source+'__signed'
-        original=s._index[source]
-        target=len(s.args)
-        s.args.append(Arg(packed,'i8',s.args[original].shape,'scratch'));s._index[packed]=target
-        s.packs.append((source,packed))
-        s.ins=[Ins(i.kind,i.attrs,target if i.arg==original else i.arg,i.off) for i in s.ins]
-        names[pos]=packed
-    oa=(128 if qa.unsigned else 0)-qa.zero_point
-    ob=(128 if qb.unsigned else 0)-qb.zero_point
+    names=[s.retarget_signed(n,s.args[s._index[n]].shape) if q.unsigned else n for n,q in zip('ab',(qa,qb))]
+    oa,ob=code_offset(qa),code_offset(qb)
     if not oa and not ob: return
     readout=s.readouts[-1]
     scale=readout.terms[0][1]
@@ -494,73 +468,56 @@ def convolution_zero_points(kernel, left, right, g, mode='forward'):
     """
     from dataclasses import replace
     from .recipes.backward import conv_transpose,conv_wgrad
-    from .requant import Readout
     s=kernel.stream
     qa,qb=left[1],right[1]
-    oa=(128 if qa.unsigned else 0)-qa.zero_point
-    ob=(128 if qb.unsigned else 0)-qb.zero_point
+    oa,ob=code_offset(qa),code_offset(qb)
     if not oa and not ob:return
     output=next(a for a in kernel.args if a.role=='output')
     readout=s.readouts[-1]
     scale=readout.terms[0][1]
-    def scratch(name,shape):
+    def fold(offset,ones_name,ones_shape,name,shape,bound,emit,perm=None,broadcast=None):
+        """One auxiliary integer contraction with a ones operand: offset * (sum of the other operand)."""
+        if not offset: return
+        s.const(ones_name,np.ones(ones_shape,dtype=np.int8))
+        accumulator_bound(bound)
         s._index[name]=len(s.args)
         s.args.append(Arg(name,'i32',shape,'scratch'))
-    def ones(name,shape):
-        s.const(name,np.ones(shape,dtype=np.int8))
-    def term(name,factor,shape,perm=None,broadcast=None,bound=0):
-        accumulator_bound(bound)
-        scratch(name,shape)
-        readout.terms.append((name,Q(factor)*scale))
+        readout.terms.append((name,Q(offset)*scale))
         if perm is not None:
             readout.permutations={**(readout.permutations or {}),name:(shape,perm)}
         if broadcast is not None:
             readout.broadcasts={**(readout.broadcasts or {}),name:broadcast}
         kernel.meta.setdefault('zero_point_corrections',[]).append(dict(tile=name,accumulator_min=-bound,accumulator_max=bound))
+        emit();s.fence()
     if mode=='forward':
         # ws_x/ws_w are the exact centered NHWC/HWIO operands produced by
         # convolution_nchw, fenced before this auxiliary schedule begins.
-        if ob:
-            small=replace(g,cout=1)
-            ones('zp_ones_w',(g.kh,g.kw,g.cin,1))
-            term('zp_sum_x',ob,(g.n,g.oh,g.ow,1),broadcast=(g.n,1,g.oh,g.ow),bound=g.kh*g.kw*g.cin*128)
-            _conv_body(s,small,'ws_x','zp_ones_w','zp_sum_x',None,1,False,True);s.fence()
-        if oa:
-            small=replace(g,n=1)
-            ones('zp_ones_x',(1,g.h,g.w,g.cin))
-            term('zp_sum_w',oa,(1,g.oh,g.ow,g.cout),perm=(0,3,1,2),bound=g.kh*g.kw*g.cin*128)
-            _conv_body(s,small,'zp_ones_x','ws_w','zp_sum_w',None,1,False,True);s.fence()
+        bound=g.kh*g.kw*g.cin*128
+        fold(ob,'zp_ones_w',(g.kh,g.kw,g.cin,1),'zp_sum_x',(g.n,g.oh,g.ow,1),bound,broadcast=(g.n,1,g.oh,g.ow),
+             emit=lambda:_conv_body(s,replace(g,cout=1),'ws_x','zp_ones_w','zp_sum_x',None,1,False,True))
+        fold(oa,'zp_ones_x',(1,g.h,g.w,g.cin),'zp_sum_w',(1,g.oh,g.ow,g.cout),bound,perm=(0,3,1,2),
+             emit=lambda:_conv_body(s,replace(g,n=1),'zp_ones_x','ws_w','zp_sum_w',None,1,False,True))
         oh,ow,kh,kw=np.indices((g.oh,g.ow,g.kh,g.kw))
         ih=oh*g.sh-g.ph+kh*g.dh;iw=ow*g.sw-g.pw+kw*g.dw
         counts=((ih>=0)&(ih<g.h)&(iw>=0)&(iw<g.w)).sum(axis=(2,3))*g.cin
         counts=counts.reshape((1,1,g.oh,g.ow))
     elif mode=='input':
-        if ob:
-            small=replace(g,cin=1)
-            ones('zp_ones_w',(g.kh,g.kw,g.cout,1))
-            term('zp_sum_g',ob,(g.n,g.h,g.w,1),broadcast=(g.n,1,g.h,g.w),bound=g.kh*g.kw*g.cout*128)
-            conv_transpose(s,small,'ws_g','zp_ones_w','zp_sum_g',1,out_i32=True);s.fence()
-        if oa:
-            small=replace(g,n=1)
-            ones('zp_ones_g',(1,g.oh,g.ow,g.cout))
-            term('zp_sum_w',oa,(1,g.h,g.w,g.cin),perm=(0,3,1,2),bound=g.kh*g.kw*g.cout*128)
-            conv_transpose(s,small,'zp_ones_g','ws_w','zp_sum_w',1,out_i32=True);s.fence()
+        bound=g.kh*g.kw*g.cout*128
+        fold(ob,'zp_ones_w',(g.kh,g.kw,g.cout,1),'zp_sum_g',(g.n,g.h,g.w,1),bound,broadcast=(g.n,1,g.h,g.w),
+             emit=lambda:conv_transpose(s,replace(g,cin=1),'ws_g','zp_ones_w','zp_sum_g',1,out_i32=True))
+        fold(oa,'zp_ones_g',(1,g.oh,g.ow,g.cout),'zp_sum_w',(1,g.h,g.w,g.cin),bound,perm=(0,3,1,2),
+             emit=lambda:conv_transpose(s,replace(g,n=1),'zp_ones_g','ws_w','zp_sum_w',1,out_i32=True))
         ih,iw,kh,kw=np.indices((g.h,g.w,g.kh,g.kw))
         h=ih+g.ph-kh*g.dh;w=iw+g.pw-kw*g.dw
         oh,ow=h//g.sh,w//g.sw
         counts=((h%g.sh==0)&(w%g.sw==0)&(oh>=0)&(oh<g.oh)&(ow>=0)&(ow<g.ow)).sum(axis=(2,3))*g.cout
         counts=counts.reshape((1,1,g.h,g.w))
     else:
-        if ob:
-            small=replace(g,cin=1)
-            ones('zp_ones_x',(g.n,g.h,g.w,1))
-            term('zp_sum_g',ob,(g.kh,g.kw,g.cout,1),perm=(2,3,0,1),bound=g.n*g.oh*g.ow*128)
-            conv_wgrad(s,small,'g__signed' if qa.unsigned else 'g','zp_ones_x','zp_sum_g',1,out_i32=True);s.fence()
-        if oa:
-            small=replace(g,cout=1)
-            ones('zp_ones_g',(g.n,1,g.oh,g.ow))
-            term('zp_sum_x',oa,(g.kh,g.kw,1,g.cin),perm=(2,3,0,1),bound=g.n*g.oh*g.ow*128)
-            conv_wgrad(s,small,'zp_ones_g','ws_x','zp_sum_x',1,out_i32=True);s.fence()
+        bound=g.n*g.oh*g.ow*128
+        fold(ob,'zp_ones_x',(g.n,g.h,g.w,1),'zp_sum_g',(g.kh,g.kw,g.cout,1),bound,perm=(2,3,0,1),
+             emit=lambda:conv_wgrad(s,replace(g,cin=1),'g__signed' if qa.unsigned else 'g','zp_ones_x','zp_sum_g',1,out_i32=True))
+        fold(oa,'zp_ones_g',(g.n,1,g.oh,g.ow),'zp_sum_x',(g.kh,g.kw,1,g.cin),bound,perm=(2,3,0,1),
+             emit=lambda:conv_wgrad(s,replace(g,cout=1),'zp_ones_g','ws_x','zp_sum_x',1,out_i32=True))
         kh,kw,oh,ow=np.indices((g.kh,g.kw,g.oh,g.ow))
         ih=oh*g.sh-g.ph+kh*g.dh;iw=ow*g.sw-g.pw+kw*g.dw
         counts=((ih>=0)&(ih<g.h)&(iw>=0)&(iw<g.w)).sum(axis=(2,3))*g.n
