@@ -32,6 +32,37 @@ def test_catalog_declines_a_hazardous_candidate_without_publishing_a_binding(mon
     assert any('unsafe device schedule:' in d['reason'] and 'HW3' in d['reason'] for d in manifest['declines'])
 
 
+@pytest.mark.parametrize('error', [ValueError, OverflowError, ZeroDivisionError])
+def test_selector_island_prepass_surfaces_errors_other_than_decline(monkeypatch, error):
+    from mlir_oot.core_aten import catalog, quantized_movement
+    from fixture_source import read
+    text = read(Path(__file__).parents[1] / 'fixtures/core_aten/mm/model.mlir')
+    def raise_(exc):
+        raise exc
+    monkeypatch.setattr(quantized_movement, 'match', lambda op, ordinals: raise_(Decline('no selector island')))
+    assert catalog.build(text)[1]['bindings']     # a decline falls through to the normal matchers
+    monkeypatch.setattr(quantized_movement, 'match', lambda op, ordinals: raise_(error('matcher bug')))
+    with pytest.raises(error, match='matcher bug'):
+        catalog.build(text)
+
+
+@pytest.mark.parametrize('name', ['mean_dim', 'avg_pool2d', 'col2im', 'convolution_backward',
+                                  '_adaptive_avg_pool2d_backward'])
+def test_catalog_does_not_read_aten_provenance(name):
+    """Matches, kernels and declines follow IR structure; prov.aten is only passed through to bindings."""
+    import re
+    from mlir_oot.core_aten import catalog
+    from fixture_source import read
+    text = read(Path(__file__).parents[1] / 'fixtures/core_aten' / name / 'model.mlir')
+    renamed = re.sub(r'prov\.aten = "aten\.[^"]*"', 'prov.aten = "aten.renamed.default"', text)
+    assert renamed != text
+    def placement(source):
+        manifest = catalog.build(source)[1]
+        bindings = [{k: v for k, v in b.items() if k != 'aten'} for b in manifest['bindings']]
+        return bindings, manifest['kernels'], manifest['declines']
+    assert placement(renamed) == placement(text)
+
+
 @pytest.mark.parametrize('kind', ['config_ld', 'config_st', 'narrow'])
 def test_kernel_boundary_declines_unproved_device_scaling_or_narrowing(kind):
     from mlir_oot.core_aten.stream import ACC, Arg, Stream
