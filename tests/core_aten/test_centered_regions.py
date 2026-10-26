@@ -72,11 +72,10 @@ def test_unproved_centered_form_declines_cleanly(options,reason):
     assert any(reason in d['reason'] for d in manifest['declines']),manifest['declines']
 
 
-def test_repeated_centered_bindings_share_one_unambiguous_schedule_proof():
+def repeated_centered_source():
     from xdsl.dialects import func
     from xdsl.dialects.builtin import FunctionType
     from mlir_oot.frontend.parse import parse_module
-    from conftest import provider,PACKAGE,POLICY
     module=parse_module(source())
     fn=next(o for o in module.walk() if o.name=='func.func')
     contraction=next(o for o in fn.walk() if o.name=='linalg.matmul')
@@ -89,9 +88,41 @@ def test_repeated_centered_bindings_share_one_unambiguous_schedule_proof():
     fn.body.block.insert_op_before(replacement,ret);fn.body.block.erase_op(ret)
     fn.properties['function_type']=FunctionType.from_lists(list(fn.function_type.inputs),[replacement.operands[0].type]*2)
     module.verify()
-    proof=provider().admit_numeric_schedule(str(module),package=PACKAGE,numeric_policy=POLICY)
+    return str(module)
+
+
+def test_repeated_centered_bindings_share_one_unambiguous_schedule_proof():
+    from conftest import provider, PACKAGE, POLICY
+    from mlir_oot.core_aten.offload import rewrite
+    text = repeated_centered_source()
+    proof=provider().admit_numeric_schedule(text,package=PACKAGE,numeric_policy=POLICY)
     assert proof['status']=='proven',proof
     assert len(proof['bindings'])==2 and len(proof['kernels'])==1
+    _, manifest, matches = build(text)
+    shared = set(matches[0].root.operands[:2])
+    assert all(value.owner not in match.consumed for value in shared for match in matches)
+    rewritten = rewrite(text, manifest)
+    assert rewritten.count('func.call @ca_') == 2
+    assert 'linalg.matmul' not in rewritten
+
+
+def test_shared_centered_matches_still_decline_swapped_results(monkeypatch):
+    from conftest import provider, PACKAGE, POLICY
+    api = provider()
+    catalog = api._core_aten_module(PACKAGE, 'catalog')
+    original = catalog.build
+
+    def swapped(*args, **kwargs):
+        device, manifest, matches = original(*args, **kwargs)
+        matches[0].result, matches[1].result = matches[1].result, matches[0].result
+        rows = manifest['bindings']
+        rows[0]['result'], rows[1]['result'] = rows[1]['result'], rows[0]['result']
+        return device, manifest, matches
+
+    monkeypatch.setattr(catalog, 'build', swapped)
+    proof = api.admit_numeric_schedule(repeated_centered_source(), package=PACKAGE, numeric_policy=POLICY)
+    assert proof['status'] == 'declined'
+    assert 'bound results' in proof['reason']
 
 
 @pytest.mark.parametrize('overflow,reason',[
@@ -129,3 +160,74 @@ def test_centered_i32_source_routes_to_proved_physical_byte_datapath(tmp_path):
     manifest=json.loads(result[3].read_text())
     assert manifest['status']=='declined' and not manifest['kernels']
     assert 'compilation' not in manifest
+
+
+def _admission_with(monkeypatch, text, mutate):
+    """Admit ``text`` with ``mutate(stream)`` applied to every emitted kernel."""
+    from conftest import provider, PACKAGE, POLICY
+    api = provider()
+    backend = api._core_aten_module(PACKAGE, 'catalog')
+    original = backend.build
+
+    def altered(*args, **kwargs):
+        module, manifest, matches = original(*args, **kwargs)
+        for match in matches:
+            if match.numeric.get('integer_readout'):
+                mutate(match.kernel.stream)
+        return module, manifest, matches
+
+    monkeypatch.setattr(backend, 'build', altered)
+    return api.admit_numeric_schedule(text, package=PACKAGE, numeric_policy=POLICY)
+
+
+def _mutated_value(text, mutate, feed):
+    _, _, matches = build(text)
+    match, = [m for m in matches if m.numeric.get('integer_readout')]
+    mutate(match.kernel.stream)
+    return int(simulate(match.kernel.stream, feed)['out'][0, 0])
+
+
+def _centered_operands(k, b):
+    return dict(x0=np.arange(1, k + 1, dtype=np.int8).reshape(1, k), x1=np.asarray(b, np.int8).reshape(k, 1))
+
+
+def test_centered_operand_load_stride_is_replayed(monkeypatch):
+    """B's operand stride 1 -> 0 re-reads B[0]: 1*4+2*4+3*4 = 24, not 32."""
+    from conftest import provider, PACKAGE, POLICY
+    text = source(k=3, unsigned=False, zp=0)
+    feed = _centered_operands(3, [4, 5, 6])
+
+    def mutate(stream):
+        stream.ins = [i._replace(attrs=tuple((k, 0 if k == 'stride' else v) for k, v in i.attrs))
+                      if i.kind == 'config_ld' and i.a('load_id') == 1 and i.a('stride') == 1 else i
+                      for i in stream.ins]
+
+    assert _mutated_value(text, lambda s: None, feed) == 32
+    assert _mutated_value(text, mutate, feed) == 24
+    assert provider().admit_numeric_schedule(text, package=PACKAGE, numeric_policy=POLICY)['status'] == 'proven'
+    proof = _admission_with(monkeypatch, text, mutate)
+    assert proof['status'] == 'declined', proof
+
+
+def test_centered_scratchpad_store_stride_is_replayed(monkeypatch):
+    """A zero CONFIG_ST stride around two gather stores: 140633, not 12529."""
+    from mlir_oot.core_aten.readout_encoding import flags
+    text = source(k=33, unsigned=False, zp=0)
+    feed = _centered_operands(33, np.arange(1, 34))
+
+    def mutate(stream):
+        current, out = None, []
+        for ins in stream.ins:
+            if ins.kind == 'config_st':
+                current = ins
+            if (ins.kind == 'mvout' and not ins.a('local') & flags()['acc_i8'] and ins.a('rows') == 2):
+                zero = current._replace(attrs=tuple((k, 0 if k == 'stride' else v) for k, v in current.attrs))
+                out.extend([zero, ins, current])
+            else:
+                out.append(ins)
+        stream.ins = out
+
+    assert _mutated_value(text, lambda s: None, feed) == 12529
+    assert _mutated_value(text, mutate, feed) == 140633
+    proof = _admission_with(monkeypatch, text, mutate)
+    assert proof['status'] == 'declined', proof

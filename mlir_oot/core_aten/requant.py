@@ -1,6 +1,6 @@
-"""Exact int32 readout ABI and portable host references.
+"""Readout instruction admission and the exact int32 host readout ABI.
 
-Device operations return full-width signed i32. Factors are reduced rationals,
+The host fallback consumes full-width signed i32. Factors are reduced rationals,
 serialized as decimal numerator/denominator strings; zero point is applied AFTER
 RNE. No floating intermediate participates in a code decision.
 """
@@ -11,6 +11,22 @@ from fractions import Fraction
 import numpy as np
 
 from .exactness import quantized
+
+
+def validate_device_readout(stream, meta, *, numeric=None, match=None, readout_options=None):
+    """Prove an integer contraction's emitted stream from its replayed dataflow.
+
+    The stream is decoded completely and replayed against the source-derived
+    expectation (``contraction_proof``); any unmodelled field refuses.
+    """
+    if meta.get('pooled_store'):
+        from .pooled_store import validate
+        return validate(stream, meta, numeric, match=match, readout_options=readout_options)
+    from .contraction_proof import admit
+
+    if match is None or match.kernel.stream is not stream or match.kernel.meta is not meta:
+        raise ValueError('device readout admission requires the source match of the emitted stream')
+    return admit(match, readout_options=readout_options)
 
 
 @dataclass
