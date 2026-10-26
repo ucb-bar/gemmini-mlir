@@ -218,7 +218,6 @@ def test_offload_binds_each_source_result_to_its_slice():
 @pytest.mark.parametrize('reason,text', [
     ('different inputs', None),
     ('bias offsets', 'bias'),
-    ('mixed exits', 'mixed'),
     ('no readout options', 'none'),
 ])
 def test_unprovable_groups_fall_back_to_separate_contractions(reason, text):
@@ -369,3 +368,34 @@ def test_backstop_compares_against_the_exact_reference():
     members[1].bits = tuple(int(np.float32(.5).view(np.uint32)) for _ in members[1].bits)
     with pytest.raises(ProofError, match='differs from the exact reference'):
         _backstop(match.kernel.stream, members, weights, bases)
+
+
+def test_pool_plan_keeps_shared_siblings_unfused(monkeypatch):
+    """Extended pool plans must decline before the plain sibling emitter."""
+    from dataclasses import replace
+    from merlin.common import mlir_query as mq
+    from mlir_oot.core_aten import integer_regions
+
+    original = integer_regions._readout_plan
+
+    def pooled(module, op, selected):
+        planned = original(module, op, selected)
+        if planned is None:
+            return None
+        return replace(planned[0], route='conv_pool'), planned[1], object()
+
+    monkeypatch.setattr(integer_regions, '_readout_plan', pooled)
+    text, _, _ = source(3, 4, (5, 7), raw=False)
+    matches, declines = shared_input.match_shared_input(mq.parse(text), readout_options=options())
+    assert not matches
+    assert any('unsupported shared-input readout route: conv_pool' in d['reason']
+               for d in declines)
+
+
+def test_mixed_width_groups_use_typed_destination_buffers():
+    text, _, _ = source(4, 6, (5, 3), raw=(False, True))
+    manifest, matches, found = fused(text)
+    match, = found
+    assert len(matches) == 1 and len(match.result_buffers) == 2
+    assert [(b['argument'], b['type']) for b in manifest['bindings'][0]['result_buffers']] == [
+        ('out0', 'tensor<4x5xi8>'), ('out1', 'tensor<4x3xi32>')]
