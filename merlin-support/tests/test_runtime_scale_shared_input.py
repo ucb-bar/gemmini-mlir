@@ -111,7 +111,8 @@ def runtime_options():
     from pathlib import Path
 
     selected=options()
-    path=Path(os.environ.get('RT_FACTS', '/tmp/claude-201127/-scratch2-lorenhung-merlin/f6514365-8ad3-487f-ad90-ea36bb1de80f/scratchpad/kextdiag/rtl-facts.json'))
+    # Vendored kextdiag RTL facts, sha256 a8d92927fad2f4aa56602b64672f2cf694e3d8ae5094e80413795fb8d270abe3.
+    path=Path(os.environ.get('RT_FACTS', Path(__file__).resolve().parent/'fixtures/runtime_scale/rtl-facts.json'))
     selected['facts']=json.loads(path.read_text())
     return selected
 
@@ -165,7 +166,7 @@ def test_mixed_i8_i32_results_have_distinct_typed_buffers():
     assert proof['kernels'][0]['quantization']=='device'
 
 
-def test_two_runtime_siblings_keep_distinct_scale_ssa():
+def test_two_runtime_siblings_keep_distinct_scale_ssa(monkeypatch):
     from mlir_oot.core_aten.runtime_scale import RuntimeScaleRef
     _,weights,selected,manifest,match=runtime_match(raw=(False,False))
     stream=match.kernel.stream
@@ -178,7 +179,18 @@ def test_two_runtime_siblings_keep_distinct_scale_ssa():
     want=np.concatenate([f32_readout(a.astype(np.int64)@w.astype(np.int64),np.float32(s),'i8').reshape(-1)
                          for w,s in zip(weights,(.25,.5))])
     np.testing.assert_array_equal(result,want)
+    from mlir_oot.core_aten import stream_proof
+    from mlir_oot.core_aten.runtime_scale_replay import runtime_scale_bits
+    execute = stream_proof.execute
+    trials = []
+    def distinct_scales(stream, buffers):
+        values = [runtime_scale_bits(ref, stream.args, buffers) for ref in sorted(refs)]
+        assert len(set(values)) == len(values)
+        trials.append(values)
+        return execute(stream, buffers)
+    monkeypatch.setattr(stream_proof, 'execute', distinct_scales)
     shared_input.admit(match,readout_options=selected)
+    assert len(trials) == 3
     first,second=sorted(refs)
     for index,ins in enumerate(stream.ins):
         if ins.a('scale_operand')==first:
@@ -211,3 +223,48 @@ def test_runtime_narrow_raw_narrow_store_state_is_independent():
                                                       for key,value in ins.attrs))
     with pytest.raises(ValueError,match='full-width sibling store'):
         shared_input.admit(match,readout_options=selected)
+
+
+@pytest.mark.parametrize('region',['integer_region','shared_input'])
+def test_runtime_oracle_obligations_are_authenticated_and_surfaced(region):
+    import copy
+    from test_runtime_scale_emission import source as integer_source
+    selected=runtime_options()
+    text=integer_source(relu=True) if region=='integer_region' else runtime_match(relu=True)[0]
+    _,manifest,matches=build(text,readout_options=selected)
+    kernel,=manifest['kernels']
+    obligations=kernel['runtime_oracle_obligations']
+    assert [row['requires'] for row in obligations]==['relu_scale_order_parity_or_nonnegative_test_input']
+    authenticate_catalog(manifest,matches)
+    for mutation in ('drop','retarget'):
+        changed=copy.deepcopy(manifest)
+        if mutation=='drop':
+            changed['kernels'][0].pop('runtime_oracle_obligations')
+        else:
+            changed['kernels'][0]['runtime_oracle_obligations'][0]['scale_operand'][0]+=1
+        with pytest.raises(ValueError,match='runtime oracle obligations'):
+            authenticate_catalog(changed,matches)
+    proof=provider().admit_numeric_schedule(text,package=PACKAGE,numeric_policy=POLICY,readout_options=selected)
+    assert proof['status']=='proven',proof
+    row,=proof['kernels']
+    assert row['runtime_oracle_obligations']==obligations
+
+
+def test_decoded_store_cannot_escape_its_typed_sibling_buffer():
+    from types import SimpleNamespace
+    from mlir_oot.core_aten.readout_encoding import flags
+    from mlir_oot.core_aten.stream import ACC, Arg, Stream
+    from mlir_oot.core_aten.stream_proof import decode
+
+    members = [SimpleNamespace(n=2, narrow=False), SimpleNamespace(n=2, narrow=False)]
+    names = dict(out0=0, out1=1)
+    s = Stream([Arg(name, 'i32', (1, 2), 'output') for name in names])
+    s.config_st(8)
+    s.mvout((0, 0), ACC(0, full=True), 2, 1)
+    state = decode(s.ins[0]).fields
+    command = decode(s.ins[1])
+    assert shared_input._decoded_store(command, state, names, members, [0, 2], 4, flags()).member == 0
+    # An offset past out0 used to be reinterpreted as an in-bounds store to out1.
+    escaped = decode(s.ins[1]._replace(off=8))
+    with pytest.raises(ValueError, match='different sibling output'):
+        shared_input._decoded_store(escaped, state, names, members, [0, 2], 4, flags())

@@ -329,8 +329,9 @@ def _decoded_store(command, store_state, names, members, bases, element, bits):
     if (place.garbage or not place.accumulator or place.accumulate or command.arg not in outputs
             or store_state is None):
         raise ValueError('shared-input store is not an accumulator readout of a bound output')
+    owner = None
     if 'out' not in names:
-        member = next(i for i in range(len(members)) if command.arg == names[f'out{i}'])
+        member = owner = next(i for i in range(len(members)) if command.arg == names[f'out{i}'])
         element = 1 if members[member].narrow else 4
         position, remainder = divmod(command.off, element)
         position += bases[member]
@@ -339,6 +340,8 @@ def _decoded_store(command, store_state, names, members, bases, element, bits):
     member = next((i for i in range(len(members) - 1, -1, -1) if bases[i] <= position), None)
     if remainder or member is None:
         raise ValueError('shared-input store is misaligned with every sibling result')
+    if owner is not None and member != owner:
+        raise ValueError('shared-input store position belongs to a different sibling output')
     sibling = members[member]
     row, col = divmod(position - bases[member], sibling.n)
     cols = fields['num_cols']
@@ -547,7 +550,10 @@ def source_reference(match, options):
 def _backstop(stream, members, weights, bases, trials=3):
     """Execute the decoded commands and compare bit for bit with Merlin's exact readout reference."""
     from .stream_proof import execute, require
+    from .runtime_scale_replay import runtime_scale_trial
 
+    scale_args = sorted({m.scale_ref.arg_index for m in members if m.scale_ref is not None})
+    scale_offsets = {index: k for k, index in enumerate(scale_args)}
     rng = np.random.default_rng(0x51b1)
     names = {a.name: i for i, a in enumerate(stream.args)}
     for trial in range(trials):
@@ -560,9 +566,8 @@ def _backstop(stream, members, weights, bases, trials=3):
             if arg.role == 'const':
                 data = stream.consts[arg.name]
             elif arg.role == 'input':
-                scale_args = {m.scale_ref.arg_index for m in members if m.scale_ref is not None}
-                data = sources[arg.name] = (np.array([(0., .25, .5)[trial % 3]], np.float32)
-                                            if index in scale_args else operand(arg.shape))
+                data = sources[arg.name] = (runtime_scale_trial(trial, offset=scale_offsets[index])
+                                            if index in scale_offsets else operand(arg.shape))
             else:
                 data = np.full(arg.shape, 0x5A if arg.dtype == 'i8' else 0x5A5A5A5A,
                                np.int8 if arg.dtype == 'i8' else np.int32)

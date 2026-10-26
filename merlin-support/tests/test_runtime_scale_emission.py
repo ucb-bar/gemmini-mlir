@@ -20,7 +20,9 @@ from mlir_oot.core_aten.trace import stream_from_module
 from mlir_oot.frontend.parse import parse_module
 from test_runtime_scale_encoding import runtime_stream, scale_record
 
-FACTS_FILE = Path('/tmp/claude-201127/-scratch2-lorenhung-merlin/f6514365-8ad3-487f-ad90-ea36bb1de80f/scratchpad/kextdiag/rtl-facts.json')
+# Vendored byte-for-byte from the kextdiag selected-RTL facts (Merlin session f6514365, kextdiag/rtl-facts.json),
+# sha256 a8d92927fad2f4aa56602b64672f2cf694e3d8ae5094e80413795fb8d270abe3.
+FACTS_FILE = Path(__file__).resolve().parent / 'fixtures/runtime_scale/rtl-facts.json'
 PATH = dict(schema='output_path_v1', accumulator=dict(dtype='i32'),
     accumulator_stages=[dict(kind='preload', dtype='i32')],
     readout=[dict(kind='activation', function='relu', domain='accumulator'),
@@ -250,6 +252,46 @@ def test_runtime_binding_chain_mutations_are_authenticated(edge):
         return
     with pytest.raises(ValueError, match='binding'):
         authenticate_binding(binding, match)
+
+
+def test_runtime_scale_admission_refuses_second_bound_f32_input():
+    from mlir_oot.core_aten import contraction_proof
+    from mlir_oot.core_aten.runtime_scale import validate_scale_ref
+    from mlir_oot.core_aten.stream_proof import ProofError
+
+    module, match = planned_kernel()
+    selected = dict(path=PATH, scheme=dict(readout_strategy='f32_product_rne'), facts=json.loads(FACTS_FILE.read_text()))
+    stream = match.kernel.stream
+    unused = next(op for op in module.walk() if op.name == 'func.func').body.blocks[0].args[2]
+    stream.args.append(Arg('readout_scale9', 'f32', (1,), 'input'))
+    stream.__post_init__()
+    match.operands.append(('readout_scale9', unused))
+    # The extra binding is legal until CONFIG_ST reads it in place of the source scale.
+    assert contraction_proof.admit(match, readout_options=selected) == 'f32_product_rne'
+    wrong = RuntimeScaleRef(len(stream.args) - 1)
+    validate_scale_ref(wrong, stream.args)
+    changed = 0
+    for index, ins in enumerate(stream.ins):
+        if ins.a('scale_operand') is not None:
+            attrs = dict(ins.attrs, scale_operand=wrong)
+            stream.ins[index] = ins._replace(attrs=tuple(sorted(attrs.items())))
+            changed += 1
+    assert changed
+    with pytest.raises(ProofError, match='decoded readout activation or scale'):
+        contraction_proof.admit(match, readout_options=selected)
+
+
+def test_runtime_scale_admission_refuses_rewritten_meta_source():
+    from mlir_oot.core_aten import contraction_proof
+    from mlir_oot.core_aten.stream_proof import ProofError
+
+    _, match = planned_kernel()
+    selected = dict(path=PATH, scheme=dict(readout_strategy='f32_product_rne'), facts=json.loads(FACTS_FILE.read_text()))
+    assert contraction_proof.admit(match, readout_options=selected) == 'f32_product_rne'
+    meta = match.kernel.meta
+    meta['scale_operand'] = dict(meta['scale_operand'], source=dict(func_arg=2, element_index=0))
+    with pytest.raises(ProofError, match='recorded runtime scale operand'):
+        contraction_proof.admit(match, readout_options=selected)
 
 
 def test_runtime_v1_retains_nonzero_seed_readout_on_host():
