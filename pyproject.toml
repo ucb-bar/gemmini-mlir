@@ -13,13 +13,15 @@ dependencies = ["merlin>=0.0.1", "xdsl>=0.68,<0.76", "z3-solver", "jsonschema", 
 gemmini-opt = "gemmini.cli:main"
 
 [project.entry-points."merlin.backends"]
-gemmini = "gemmini.provider"
+gemmini = "gemmini.backend"
 
 [tool.setuptools]
-packages = ["gemmini", "gemmini.backend"]
-package-dir = { gemmini = "compiler", "gemmini.backend" = "compiler/backend" }
+package-dir = {"" = "src"}
 include-package-data = false
 
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["gemmini", "gemmini.*"]
+
 [tool.setuptools.package-data]
-gemmini = ["TUNING_KNOBS.json", "tuning.json"]
-"gemmini.backend" = ["*.json", "data/*.yaml", "data/*.json"]
+gemmini = ["*.json", "data/*.yaml", "data/*.json"]

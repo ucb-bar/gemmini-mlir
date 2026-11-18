@@ -1,126 +1,296 @@
-# Gemmini compiler architecture refactor
+# Gemmini backend for Merlin
 
-The `refactor/architecture` branch adds an installed provider that consumes the
-selected Merlin shared compiler library. The paper branch and permanent tag
-below remain the exact archival baseline. Existing compiler and experiment
-files have not been rewritten by this packaging step.
+Merlin captures programs, matches source operations, chooses fusion and device
+regions, and produces canonical Merlin Interface IR. This package lowers an
+admitted Interface region to Gemmini operations and target artifacts. It owns
+Gemmini legality, target schedules, instruction encoding and ABI adaptation.
 
-Install the matching Merlin refactor checkout and this package in a Python 3.12
-or newer Linux environment:
+All backends use one selected Merlin installation. This repository has no embedded
+Merlin SDK or separate host compiler.
+
+Use the coordinated
+[Merlin `refactor/repository-layout`](https://github.com/ucb-bar/merlin/tree/refactor/repository-layout)
+and [Gemmini `refactor/architecture`](https://github.com/ucb-bar/gemmini-mlir/tree/refactor/architecture)
+branches for this integration. They contain source reorganization and Interface
+boundary changes; the coverage and deferred execution qualification below still apply.
+
+## Compile a region
+
+Install the coordinated Merlin checkout and this package in Python 3.12+:
 
 ```sh
-python -m pip install -e /path/to/merlin[verify,targetgen]
+python -m pip install -e /path/to/merlin[compiler,verify,targetgen]
 python -m pip install -e .
-python examples/matmul.py --output out/build/matmul
-# The same Python service is exposed by the installed command.
-gemmini-opt examples/matmul.mlir --output out/build/another-matmul
+gemmini-opt examples/matmul.mlir --output out/build/matmul
 ```
 
-The example compiles explicit signed int8 multiplication with int32 accumulation
-into LLVM dialect and a command plan. It does not link an ELF or execute hardware.
-Its `gemmini.json` binds source and artifact hashes and explicitly records
-that execution and qualification have not occurred. Unsupported source fails;
-an existing output directory is never overwritten. Mixed host lowering still
-requires the selected native MLIR/LLVM environment.
-
-The package's `gemmini.compile_source` is the active backend service. It imports
-shared implementations from the installed Merlin SDK and includes no vendored
-`merlin` package. The historical `compiler/compiler.py` remains an archival
-entrypoint selecting its captured library. The active service does not reuse
-that entrypoint's cache, whose identity assumed an embedded SDK. Cross-repository
-compatibility is being checked against the coordinated refactor checkouts;
-the package version alone is not a backend or hardware qualification.
-
-The same installed provider is registered with Merlin's `merlin.backends`
-entry-point group. The shared `merlin.api.compile` service can select it with
-`backend="gemmini"`; its output is a region artifact, so platform and hart
-requests are rejected until a complete image builder is selected.
-
-### Native region artifacts with explicit tools
-
-The shared service can also produce a RISC-V object and a candidate C transport
-wrapper for a static device-only region. Select this artifact route explicitly:
+The same path is available from Python:
 
 ```python
 from pathlib import Path
-from merlin.api import CompileOptions, compile
+from merlin.api import compile
 
-result = compile(
-    Path("examples/matmul.mlir"), backend="gemmini", output=Path("out/build/callable"),
-    options=CompileOptions(parameters={
-        "gemmini.emit": "native-object",
-        "gemmini.mlir_translate": "/selected/llvm/bin/mlir-translate",
-        "gemmini.clang": "/selected/llvm/bin/clang",
-        "gemmini.march": "rv64gc",
-        "gemmini.mabi": "lp64d",
-    }),
-)
+result = compile(Path("examples/matmul.mlir"), backend="gemmini",
+                 output=Path("out/build/matmul-python"))
 ```
 
-The ISA and psABI in this example must agree with the selected system. Paths
-are explicit executable selections; missing tools refuse before compilation.
-The tools must accept this backend's LLVM dialect, with the historical LLVM
-pin documented in `compiler/backend/data/abi.yaml`. Tool hashes, versions,
-commands and emitted source hashes are recorded in `callable.json`.
+The normal compilation boundary is:
 
-`compiler/callable.py` reconciles source tensor order with the actual emitted
-logical pointer ABI, preserves the target instruction/fence sequence, and gives
-the device function a distinct symbol. `call.c` invokes that exact device
-function; `device.o` must be emitted by the selected tools. These are concrete
-link inputs, pending admission to Merlin's shared serial control emitter.
-Command JSON remains an explanatory plan; it is not
-misreported as an executed binary payload. Tensor pointers require the selected
-logical ABI's alignment. Caller-owned output storage must be disjoint from
-inputs and other outputs, as required by the shared C call contract.
+```text
+source program
+  -> Merlin source matching, fusion and partitioning
+  -> canonical interface.matmul + interface.commit
+  -> Gemmini target conversion and scheduling
+  -> typed Gemmini IR
+  -> LLVM dialect and optional native artifacts
+```
 
-`gemmini.emit=c-call` currently refuses before compilation: the selected-platform
-accelerator completion and CPU visibility contract is not yet established.
-`native-object` produces inputs for that future integration and reports the
-unavailable admission explicitly; it does not satisfy a callable-output request.
+`merlin.compiler.lower.interface` owns source-to-Interface conversion.
+`gemmini.conversion.from_interface` owns Interface-to-Gemmini conversion.
+The default backend receives `Source(kind="merlin.interface.v1")`, never raw
+linalg or the historical `merlin_iface` grammar. Merlin's public compile service
+prepares ordinary source inputs before invoking it.
 
-This initial route refuses mixed host tasks, physical storage encodings, extra
-host workspace, module globals and external function calls. Ordinary region-only
-emission retains its broader existing behavior. The callable product is still
-not an ELF image: final linking, system/runtime admission, independent numerical
-verification and observed accelerator execution are separate obligations.
-Native object generation and hardware execution have not been qualified by the
-local wrapper transport tests. More fundamentally, no independently admitted
-selected-platform contract currently establishes that the emitted fence drains
-accelerator operations and makes their stores CPU-visible. The provider therefore
-retains native products with `c_call_admission.status=unavailable` and publishes
-no `merlin.c_call.v1` metadata. `callable.json` records the required C ABI separately
-from this missing physical completion admission. There is no boolean override.
-A compiler memory clobber and fence spelling establish emitted structure only.
+The normal implementation accepts a complete static signed-i8 GEMM function,
+including equal-batch rank-3 GEMM, with zero-initialized wrapping i32 accumulation.
+It returns raw i32 or an admitted signed-i8 readout: ordered uniform binary32
+scaling, nearest-even rounding, saturation and optional ReLU, or exact integer
+saturation. The numerical contract and dense row-major layout are explicit.
+Immutable f32 channel bias and final-axis channel scales are supported when the
+existing exact proof accepts every channel. Runtime qparams, other axes, pooling,
+extra live outputs and broader model graphs remain explicit compatibility scope. These source
+changes do not claim full parity or execution qualification.
+Source matching of static f32/channel readout currently covers rank-two GEMM.
+Batched bias or varying-channel target readout still refuses explicitly.
 
-## Archived refinement with Exo kernels
+To compile authored canonical IR, identify that input explicitly:
 
+```python
+from merlin.api import Source, compile
 
-This branch preserves the exact compiler submission used by experiment `CCA-EXO-R3`. It is an archival experiment version, with its original source under `compiler/` and its setup and results under `experiment/`.
+source = Source(Path("region.interface.mlir").read_text(),
+                kind="merlin.interface.v1")
+result = compile(source, backend="gemmini", output=Path("out/build/interface"))
+```
 
-| Item | Record |
-|---|---|
-| Experiment branch | `paper/refinement/exo-kernels-4plus4h` |
-| Original run | `/work/merlin/tasks/el4-grader-throughput-20261024/merlin/out/runs/gemmini/phase1/cca-coverage-20261029-cca-exo-r3` |
-| Source digest | `4994f7b478047decf473e8263f6246b493f5189f0fbfef70b921ba8f99b012f7` |
-| Source files | 1251 |
-| Paper revision | `24181ce016544dac2742825dbc401230ebb85100` |
+The normal route saves typed Gemmini IR, LLVM-dialect IR and provider records.
+`--llvm-bin /absolute/path/to/llvm/bin` additionally selects native object
+construction and its independent instruction audit. Execution and numerical
+qualification remain separate from compilation.
 
-Start with [the manifest](experiment/manifest.json), [experimental setup](experiment/setup.json), and [recorded metrics](experiment/metrics.json). The [measurement records](experiment/measurement-records.csv) retain image and cache-profile identities. [Selected master rows](experiment/selected-master-records.csv) preserve the original panel selection where it exists. Rows from different images are not silently pooled.
+## Review fusion and lowering
 
-Verify the compiler bytes without executing it:
+The public backend contracts are imported from
+`merlin.compiler.backend.interface`. Canonical parsing lives in
+`merlin.compiler.ir.interface_contract`. Backend authors use these without
+importing the host compiler driver or evaluator; SDK30 declares their reviewed
+dependency set and shared transformations remain in the selected Merlin base.
+
+| Question | Open first |
+| --- | --- |
+| Which implementations are available? | `src/gemmini/capabilities.py`: raw and readout families |
+| Which source chain is fused, and why? | Merlin `compiler/lower/interface_readout.py`: `match_readout()` |
+| How is it lowered to Gemmini? | `src/gemmini/conversion/from_interface.py`: `admit_interface()` and `convert_interface()` |
+
+Merlin discovers raw and fused source groups and checks their complete boundaries.
+Its matcher preserves the original ordered scale bits, rounding, clamp and live
+outputs in `interface.commit`'s typed readout record. Gemmini then checks whether
+its existing store implements that exact arithmetic. A declared fusion capability
+does not replace the numerical proof. Validation checks the region without
+building a kernel; materialization happens in the compilation stage.
+
+For example, a matmul followed by an admitted scaling/bias/rounding/clamp chain
+can become one target region. `readout.v2` retains the actual scalar or channel
+constants as `interface.commit.readout_params`, with ordered steps referencing
+those SSA operands. The original f32 bias stays f32. Target admission proves an
+equivalent i32 preload, if one exists; it never substitutes a rounded bias by
+inspection. Varying store scales reuse the existing per-column strategy without
+hidden scratch. A second live accumulator consumer prevents this linear fusion.
+Dynamic parameters and a failed channel proof refuse with a reason.
+
+The shared compile service saves `merlin.interface.mlir`. System compilation
+also records candidate refusals and selected regions in its planning artifacts.
+Within a provider preference, the baseline policy tries larger admitted regions
+first and then stable identities; it makes no measured performance claim.
+
+Optional native compilation adds `call.c` and `c_call_requirements`, binding the
+actual object and input/output order. These are proposed call requirements.
+When a bias preload is proved, the wrapper binds its exact i32 table as aligned
+read-only storage. It remains derived target data, not another runtime argument;
+the two program inputs and one output keep their original order. The table and
+its byte count are checked against the target readout proof and ABI record.
+Merlin's `SystemCompiler` or `PlannedCompiler` requires an original-caller
+`validate_completion` callback before using the device wrapper for C dispatch.
+That callback must check the selected platform's completion and CPU-visibility
+contract against the actual products. A fence or object audit does not approve
+the call, and no such hardware evidence was generated in this source-only work.
+
+## Historical compatibility routes
+
+Older source matchers and schedules remain available explicitly:
+
+- `--pipeline direct` selects the preserved paper source/logical grammar route,
+  including its existing mixed-source callbacks and numerical readout proofs.
+- `--pipeline source` selects the source-function compatibility pass. It delegates
+  source normalization to Merlin and then uses the canonical Interface converter.
+- `--pipeline primitive` accepts explicit typed Gemmini commands with LLVM control
+  flow. Start with `python examples/typed_matmul.py --output out/build/typed`.
+
+For example:
 
 ```sh
-python3 experiment/verify_snapshot.py
+gemmini-opt examples/matmul.mlir --pipeline direct --output out/build/legacy-direct
 ```
 
-The original `compiler/manifest.yaml` declares the compiler entrypoints. Shared imported code shipped within the frozen compiler is retained because it is part of the measured source identity. Additional captured generic-library dependencies, when available, are under `dependencies/`. The manifest pins the remaining evaluator and toolchain records. Reconstruction of a full execution environment remains part of the artifact package.
+Python callers select the same route with
+`CompileOptions(parameters={"gemmini.pipeline": "direct"})`.
+`gemmini.compile_source()` now uses Merlin's normal preparation boundary;
+`gemmini.compile_legacy_source()` names the old direct convenience service.
+`compatibility.py` retains explicitly named legacy proposal hooks and recipes.
+They do not participate in normal source discovery or reinterpret existing tickets
+as Interface tickets.
 
-The archived measurements are historical observations. No compiler, agent, simulator or FPGA experiment was rerun to prepare this branch. Construction-suite completion and the frozen 89-case kernel panel have different scopes. Read the setup and per-record statuses before interpreting an aggregate.
+For an existing selection produced through the historical source proposal
+protocol, bind the explicit adapter at both discovery and compilation. Do not
+combine its old patterns or recipes with the normal backend's Interface context.
+Given that same checked `selection`, its compilation binding is:
 
-## Run identity
+```python
+from gemmini.compatibility import legacy_source_backend
+from merlin.api import CompileOptions, compile
+from merlin.compiler.system import PlannedCompiler, RegionBackend
 
-Original result ID: `CCA-EXO-R3`. Permanent measured-snapshot tag: `mlsys-paper-v1/refinement/exo-kernels-4plus4h`. This branch adds navigation metadata to that snapshot. Compiler and dependency trees and all saved measurements are unchanged. The tag retains the original complete commit.
+options = CompileOptions(parameters={"gemmini.pipeline": "direct"})
+binding = RegionBackend(legacy_source_backend, entry="forward", options=options)
+compiler = PlannedCompiler(selection, {"gemmini": binding})
+result = compile(Path("model.mlir"), backend=compiler,
+                 output=Path("out/build/legacy-planned"))
+```
 
-Names containing `4plus4h` mean four hours of seed construction followed by four additional hours of refinement. A `30min` suffix is the local study budget after its existing seed, not the cost of constructing the seed.
+Use `legacy_source_backend` as the provider during that selection's discovery,
+too. It exposes the original `describe`, `propose`, `propose_page` and selected
+lowering contract; it refuses compilation unless `direct` is explicitly selected.
+Existing target/numerical admission, topology checks and ticket identities still
+apply. This adapter preserves the old dense/readout proposal domain; it does not
+grant new source coverage or a synchronous device call ABI.
 
-See [the experiment index](https://github.com/ucb-bar/gemmini-mlir/tree/paper/index) for all original run IDs, paths, commits and source digests.
+`conversion/from_source.py` remains the `gemmini-from-source` xDSL compatibility
+pass. `conversion/to_llvm.py` exposes the real `GemminiToLLVMPass` for target
+conversion. Native emission needs an explicit LLVM tool directory. A final linked
+ELF needs a fresh instruction audit after its runtime is linked.
+
+## Where the implementation lives
+
+```text
+src/gemmini/
+  backend.py             # canonical input contract, implementation offers and lowering
+  capabilities.py        # implemented Interface constraints and artifact pipelines
+  api.py                 # public Merlin call and explicit direct compatibility service
+  pipelines.py           # Interface conversion service and preserved source strategies
+  compatibility.py       # historical linalg proposal hooks and selected recipes
+  dialect.py             # semantic command operations and preserved typed forms
+  semantic.py            # named command fields, dynamic operands and verification
+  adapter.py             # target ABI and completion hooks
+  patterns/              # historical source matching and target numerical legality
+  machine/               # semantic commands, terminal encoding and target requirements
+  frontend/              # preserved compatibility grammar and input records
+  conversion/
+    from_interface.py    # canonical Merlin Interface -> typed Gemmini IR
+    readout.py           # exact static bias/scale admission and target proof records
+    from_source.py       # explicit source-function compatibility pass
+    source/              # preserved source adapters
+    typed.py             # typed Gemmini input and artifact service
+    to_llvm.py           # Gemmini operation conversion
+    native.py            # optional native tool and artifact construction
+  lower/                 # dense, convolution, products, movement and fused schedules
+    primitive/           # preserved typed kernel-building implementations
+  transforms/overrides/  # local customizations of shared scheduling contracts
+  emit/                  # typed emission, callable products and instruction audits
+  data/                  # selected target/profile declarations
+examples/
+tests/
+```
+
+Shared region boundaries and outlining live in
+`merlin.compiler.partition.callback_regions`. Host compilation and LLVM
+materialization live in `merlin.compiler.build.host_regions` and
+`merlin.compiler.build.llvm_bundle`. Those owners do not import Gemmini.
+
+`describe_compiler()` describes canonical input operations, implementation
+constraints, target pipelines and artifacts. `propose_interface()` checks an
+already prepared region and offers a target recipe. Merlin binds the offer to
+source operations, ports, placement and independent admission. The OOT provider
+does not search the original model for source fusion opportunities.
+
+These boundary changes have received source-only review. No compiler runs, tests,
+native builds or experiments have qualified them. Structural verification does
+not prove arithmetic, dynamic ranges, physical completion or actual execution.
+
+## Follow a shared transformation
+
+To inspect shared transformations in the preserved paper schedule, select
+`--pipeline direct` and open `lower/dense/base.py`:
+
+1. `_schedule` constructs Merlin's `DenseProblem`, `DenseResources` and
+   `DenseLoopStorage` from the admitted geometry and Gemmini storage mapping.
+2. It calls `merlin.compiler.schedule.dense.compact.schedule_compact_dense`.
+   Merlin constructs and checks the counted schedule. `_adapter` maps shared
+   load/preload/compute/store operations to Gemmini instruction operands.
+3. Retained and segmented routes use the same shared loop, operand-retention,
+   transfer and completion analyses. The selected target route supplies its
+   resource limits and additional legality checks.
+4. `machine/commands.py` retains the unpacked command fields. `emit/context.py`
+   builds named Gemmini operations with scalar control and address calculations.
+5. The target module is verified and saved. `conversion/to_llvm.py` then lowers
+   it using the terminal ISA packers, preserving source/task attributes.
+
+Convolution follows the same pattern with Merlin's checked window-transfer and
+counted-loop APIs. Many scheduling-library entries are Python rewrite functions,
+not standalone native MLIR passes. A backend composes the applicable functions;
+it does not automatically run every library transformation.
+
+`examples/native.py` retains explicit kernel-builder options for inspecting
+preserved implementations. The native artifact builder itself imports no
+example kernel classes.
+
+## Customize a pass without forking Merlin
+
+All backends use the same selected Merlin base. Put a Gemmini-specific pass in
+`transforms/`; put a local customization of a shared pass in
+`transforms/overrides/`. The current store-epoch and segmented-frontier overrides
+name their base contracts and retain the original verification and refusal rules.
+Lowering selects them explicitly at the relevant stage. Import order does not
+replace a shared Merlin function for another backend.
+
+An override may compose the shared operation, supply an existing target hook, or
+implement a named alternative with the same boundary contract. If the shared API
+needs a reusable hook, add it once to the common Merlin base. Keep the changed pass
+implementation in this repository rather than carrying another SDK checkout.
+
+Future source publications use the host-selected layout policy: installed `src/`
+entrypoints or native CMake sources, with generated builds/results and copied SDKs
+excluded. Layout conformance is separate from numerical and hardware verification.
+
+## Artifact and execution scope
+
+`gemmini.pipeline=direct` retains explicit native-object emission through the
+`gemmini.emit=native-object` tool/ISA options. It does not publish an admitted
+synchronous C-call boundary: selected-platform accelerator completion and CPU
+visibility still need independent evidence. `gemmini.emit=c-call` explicitly refuses.
+The primitive pipeline also preserves its original stock hardware-profile restrictions.
+
+These are region compilers. Platform image construction and hart selection belong
+to Merlin's selected system builder. Native tool invocation, arithmetic correctness,
+memory visibility and observed accelerator execution are separate claims.
+
+## Reproduce the original work
+
+The exact paper compiler, frozen SDKs and measured records remain on
+[`mlsys-paper-v1/refinement/exo-kernels-4plus4h`](https://github.com/ucb-bar/gemmini-mlir/tree/mlsys-paper-v1/refinement/exo-kernels-4plus4h).
+The later paper metadata, including the final experiment identity and manifest,
+remain on [`paper/refinement/exo-kernels-4plus4h`](https://github.com/ucb-bar/gemmini-mlir/tree/paper/refinement/exo-kernels-4plus4h).
+The handwritten source and its experiment/reproduction drivers remain at
+[`9e30aa0`](https://github.com/ucb-bar/gemmini-mlir/tree/9e30aa0f15f6985539697c71d92294fde1846372).
+Those references preserve their original inputs and evidence. The active package
+keeps the reusable compiler implementations; it does not carry their SDK copies,
+measured catalogs or run payloads.

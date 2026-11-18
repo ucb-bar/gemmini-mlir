@@ -3,14 +3,14 @@
 import argparse
 from pathlib import Path
 
-from gemmini import compile_source
+from merlin.api import compile
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=Path("out/build/matmul"))
     args = parser.parse_args()
-    result = compile_source(Path(__file__).with_suffix(".mlir").read_text(encoding="utf-8"), output=args.output)
+    result = compile(Path(__file__).with_suffix(".mlir"), backend="gemmini", output=args.output)
     print(result.manifest)
 
 
