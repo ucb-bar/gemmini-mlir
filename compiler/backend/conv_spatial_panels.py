@@ -370,6 +370,20 @@ def lower(ctx, ifm, rhs, dst, attributes, *, physical_views=None, allow_wide=Fal
         spatial_epoch=plan_spatial_compute_group(prepared)
         if spatial_epoch is not None:
             prepared=replace(prepared,group=spatial_epoch.group,epoch=spatial_epoch.epoch)
+    segment_choice=knob('CONV_SPATIAL_K_SEGMENTS',default='off',values=('off','drain','overlap'),
+        root=Path(__file__).resolve().parent.parent)
+    k_segments=None
+    if segment_choice!='off':
+        # Same live-row unroll bound and input-preparation choice as the
+        # incumbent; selection itself is the general requested-traffic rule.
+        from .conv_spatial_segments import plan_spatial_k_segments
+        k_segments=plan_spatial_k_segments(prepared,mode=segment_choice,
+            max_row_blocks=knob('CONV_SPATIAL_GROUP_ROWS',default=2,values=(2,4),
+                root=Path(__file__).resolve().parent.parent) if spatial_epoch_choice=='pair_m' else 1,
+            input_blocks=knob('CONV_INPUT_TRANSFERS',default='primitive',values=('primitive','block64'),
+                root=Path(__file__).resolve().parent.parent)=='block64')
+        if k_segments is not None:
+            prepared=replace(prepared,group=k_segments.group,epoch=k_segments.epoch)
     uniform_choice=knob('CONV_UNIFORM_STORES',default='off',values=('off','batched'),
         root=Path(__file__).resolve().parent.parent)
     uniform_stores=None
@@ -392,7 +406,18 @@ def lower(ctx, ifm, rhs, dst, attributes, *, physical_views=None, allow_wide=Fal
     transfer_choice=knob('CONV_RHS_TRANSFERS',default='primitive',
         values=('primitive','block64','with_input_block64'),root=Path(__file__).resolve().parent.parent)
     transfer_plans={}
-    if transfer_choice=='block64' or (transfer_choice=='with_input_block64' and input_plan is not None):
+    if k_segments is not None and (transfer_choice=='block64' or (
+            transfer_choice=='with_input_block64' and input_plan is not None)):
+        from .conv_spatial_segments import plan_segment_rhs_transfers
+        panel=prepared.group.panel
+        full_n,last_n=divmod(p.output_channels,isa.DIM)
+        phases,tail_n=divmod(full_n,panel.column_blocks)
+        signatures=[]
+        if phases:signatures.append((isa.DIM,)*panel.column_blocks)
+        remainder=(isa.DIM,)*tail_n+((last_n,)if last_n else ())
+        if remainder:signatures.append(remainder)
+        transfer_plans=plan_segment_rhs_transfers(prepared,signatures)
+    elif transfer_choice=='block64' or (transfer_choice=='with_input_block64' and input_plan is not None):
         from .conv_rhs_transfers import plan_spatial_rhs_transfers
         panel=prepared.group.panel
         full_n,last_n=divmod(p.output_channels,isa.DIM)
@@ -434,10 +459,16 @@ def lower(ctx, ifm, rhs, dst, attributes, *, physical_views=None, allow_wide=Fal
                 f['output_row'],f['output_column'],attrs,
                 uniform_columns=prepared.uniform_columns)
         else:raise ValueError('unknown spatial convolution effect '+kind)
-    receipt=_emit(prepared,builder,emit,lambda kind,fields:ctx.fence(),transfer_plans,input_plan,source_coordinates,
-        None if uniform_stores is None else lambda outputs:uniform_stores.emit(ctx,dst,outputs))
+    store_group=None if uniform_stores is None else lambda outputs:uniform_stores.emit(ctx,dst,outputs)
+    if k_segments is None:
+        receipt=_emit(prepared,builder,emit,lambda kind,fields:ctx.fence(),transfer_plans,input_plan,source_coordinates,
+            store_group)
+    else:
+        from .conv_spatial_segments import emit_k_segments
+        receipt=emit_k_segments(prepared,builder,emit,lambda kind,fields:ctx.fence(),transfer_plans,input_plan,
+            source_coordinates,store_group,mode=k_segments.mode)
     ctx.fence()
-    spatial_realization=spatial_epoch.realization if spatial_epoch is not None else None
+    spatial_realization=spatial_epoch.realization if spatial_epoch is not None and k_segments is None else None
     if uniform_stores is not None and spatial_realization is not None:
         spatial_realization=dict(spatial_realization,
             readout='exact identical CONFIG_ST store group; selected same-queue completion; original group-end drain',
@@ -457,7 +488,12 @@ def lower(ctx, ifm, rhs, dst, attributes, *, physical_views=None, allow_wide=Fal
         input_transfer_selection=input_choice,
         input_block_transfers=input_plan.realization if input_plan is not None else None,
         rhs_transfer_selection=transfer_choice,
-        rhs_block_transfers=[v.realization for v in transfer_plans.values()if v is not None])
+        rhs_block_transfers=[v.realization for v in transfer_plans.values()if v is not None]
+            if k_segments is None else
+            [x.realization for v in transfer_plans.values()if v is not None for x in v])
+    if segment_choice!='off':
+        receipt['k_segment_selection']=segment_choice
+        receipt['k_segments']=k_segments.realization if k_segments is not None else None
     if prepared.uniform_columns is not None:
         prepared.uniform_columns.validate_source(p.output_channels, attrs)
         receipt['column_readout'] = dict(

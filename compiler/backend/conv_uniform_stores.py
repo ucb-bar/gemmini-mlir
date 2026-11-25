@@ -9,7 +9,9 @@ existing selected identical-config ordered-store law.
 from dataclasses import asdict
 from hashlib import sha256
 
-from merlin.compile.scheduling.convolution_output_groups import ConvolutionOutputGroup
+from merlin.compile.scheduling.convolution_output_groups import (
+    ConvolutionOutputGroup, ConvolutionSegmentedOutputGroup,
+)
 from . import isa
 from .column_batches import _admission
 from .dense_ready import uniform_store_command
@@ -66,7 +68,7 @@ class _Terminal:
 
 class UniformConvolutionStores:
     def __init__(self,prepared,dtype):
-        if type(prepared.group) is not ConvolutionOutputGroup:
+        if type(prepared.group) not in (ConvolutionOutputGroup, ConvolutionSegmentedOutputGroup):
             raise ValueError('uniform stores require the original complete output group')
         prepared.group.__post_init__()
         self.prepared,self.dtype=prepared,dtype

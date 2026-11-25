@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 
-from .affine_gather_runs import ConvolutionGatherRuns, ConvolutionResidentPanel
+from .affine_gather_runs import ConvolutionGatherRuns, ConvolutionResidentPanel, ConvolutionSegmentedPanel
 
 
 class ConvolutionGroupContinuation:
@@ -109,6 +109,65 @@ class ConvolutionRowFragmentGroup(ConvolutionOutputGroup):
             raise ValueError("row fragments exceed their original source-row horizon")
         pixels=count*self.gather.output_spatial[2]
         return tuple((first,min(self.panel.tile,pixels-first))for first in range(0,pixels,self.panel.tile))
+
+
+@dataclass(frozen=True)
+class ConvolutionSegmentedOutputGroup:
+    """Live M/N partial-sum tiles fed one reduction segment at a time.
+
+    Every output tile owns one disjoint accumulator tile for its complete
+    original reduction. Activation tiles stay below the segmented RHS buffers.
+    The accessor contract matches :class:`ConvolutionOutputGroup`.
+    """
+
+    panel: ConvolutionSegmentedPanel
+    row_blocks: int
+    output_rows: int = 1
+
+    def __post_init__(self):
+        if type(self.panel) is not ConvolutionSegmentedPanel:
+            raise ValueError("original segmented resident panel required")
+        self.panel.__post_init__()
+        if (
+            type(self.row_blocks) is not int
+            or self.row_blocks <= 0
+            or type(self.output_rows) is not int
+            or not 0 < self.output_rows <= self.row_blocks
+            or self.row_blocks * self.panel.tile > self.panel.lhs_rows
+            or self.row_blocks * self.panel.accumulator_rows > self.panel.accumulator_capacity_rows
+        ):
+            raise ValueError("live spatial/output group exceeds its disjoint operand or accumulator windows")
+
+    def lhs_row(self, row_block):
+        if type(row_block) is not int or not 0 <= row_block < self.row_blocks:
+            raise ValueError("spatial tile exceeds its live output group")
+        return row_block * self.panel.tile
+
+    def accumulator_row(self, row_block, column_block, *, active_column_blocks=None):
+        active = self.panel.column_blocks if active_column_blocks is None else active_column_blocks
+        if (
+            type(active) is not int
+            or not 0 < active <= self.panel.column_blocks
+            or type(column_block) is not int
+            or not 0 <= column_block < active
+        ):
+            raise ValueError("column tile exceeds its live output group")
+        self.lhs_row(row_block)
+        return (row_block * active + column_block) * self.panel.tile
+
+
+def plan_convolution_segmented_output_group(panel, pixels, *, row_blocks):
+    """Bind a segmented panel to the exact live M extent it was sized for.
+
+    The panel's column count already divides the accumulator among
+    ``row_blocks`` live M tiles; a smaller spatial extent keeps fewer tiles.
+    """
+    if type(panel) is not ConvolutionSegmentedPanel:
+        raise ValueError("original segmented resident panel required")
+    panel.__post_init__()
+    if any(type(value) is not int or not 0 < value < 1 << 63 for value in (pixels, row_blocks)):
+        raise ValueError("positive bounded spatial extent and live row bound required")
+    return ConvolutionSegmentedOutputGroup(panel, min(row_blocks, (pixels + panel.tile - 1) // panel.tile))
 
 
 def plan_rolling_convolution_row_fragments(schedule, rhs, input_rows, *, max_row_blocks=16, max_output_rows=1):

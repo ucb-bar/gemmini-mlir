@@ -377,6 +377,15 @@
       ],
       "mechanism": "capacity_bounded_convolution_output_compute_groups"
     },
+    "CONV_SPATIAL_K_SEGMENTS": {
+      "values": [
+        "off",
+        "drain",
+        "overlap"
+      ],
+      "mechanism": "k_segmented_resident_spatial_convolution_panels",
+      "note": "off keeps complete-K panels; drain/overlap admit ACC-resident partial sums with single/double-buffered K segments when requested bytes fall"
+    },
     "DENSE_INPUT_PIPELINE": {
       "values": [
         "off",
