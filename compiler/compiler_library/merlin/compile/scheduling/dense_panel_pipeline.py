@@ -24,6 +24,12 @@ from .library_sources import admission_point
 
 DRAIN = "merlin_dense_panel_drain"
 ISSUE_ORDERS = ("compute_then_prefetch", "prefetch_rhs_between_columns")
+# Batched disjoint-ACC initializers may share one drained epoch with pure
+# operand staging (no compute or readout). Both are load-queue transfers with
+# per-channel load state captured in issue order; destinations are proved
+# disjoint and the epoch's full drain still precedes every consumer.
+INITIALIZATION_WITH_STAGING = "ordered_snapshot_disjoint_accumulator_with_operand_staging"
+BATCHED_INITIALIZATION = ("ordered_snapshot_before_disjoint_accumulator_issue", INITIALIZATION_WITH_STAGING)
 
 
 @dataclass(frozen=True)
@@ -937,9 +943,13 @@ def _verify_dense_epochs(
     initializer_budget = (
         admission.max_issued_initializations
         if type(admission) is DenseRetainedReductionAdmission
-        and admission.initialization_configuration == "ordered_snapshot_before_disjoint_accumulator_issue"
+        and admission.initialization_configuration in BATCHED_INITIALIZATION
         else 1
     )
+    # Only the explicit staging conjunction admits initializers beside pure
+    # operand loads; compute and readout never share an initializer epoch.
+    initializer_staging = (type(admission) is DenseRetainedReductionAdmission
+                           and admission.initialization_configuration == INITIALIZATION_WITH_STAGING)
     summaries = []
     for outer in epochs:
         marker = outer[-1][0]
@@ -991,10 +1001,16 @@ def _verify_dense_epochs(
             and readout_compute_admission is None
             or stores > admission.max_issued_readouts
             or initializations
-            and (loads or writes or stores)
+            and (writes or stores or loads and not initializer_staging)
             or initializations > initializer_budget
         ):
             raise ValueError("initialization or readout exceeds the selected separate completion epoch")
+        if initializations and loads:
+            for access in initialization_writes:
+                prove_assigned(access)
+            for write in initialization_writes:
+                for load in loads:
+                    prove_disjoint(write, load, outer)
         if initializations > 1:
             # Simultaneously issued initializers: every dynamic ACC destination
             # pair must be disjoint and inside the assigned accumulator view.
@@ -1698,9 +1714,9 @@ class DenseRetainedReductionAdmission:
             or self.load_configuration != "ordered_snapshot_before_data_issue"
             or self.descriptor != "preload_immediately_paired_with_compute"
             or self.initialization_configuration not in ("separate_drained_initialization",
-                "ordered_snapshot_before_disjoint_accumulator_issue")
+                *BATCHED_INITIALIZATION)
             or self.max_issued_initializations > 1
-            and self.initialization_configuration != "ordered_snapshot_before_disjoint_accumulator_issue"
+            and self.initialization_configuration not in BATCHED_INITIALIZATION
             or self.readout_configuration not in ("separate_drained_readout", "ordered_snapshot_before_store_issue")
             or self.max_issued_readouts > 1
             and self.readout_configuration != "ordered_snapshot_before_store_issue"
@@ -2064,13 +2080,15 @@ def verify_dense_retained_reduction(
     for outer in epochs:
         selected = [s for s in sites if outer[-1][0] in {scope for scope, _, _ in s.scopes}]
         kinds = {type(s.operation) for s in selected}
+        staged = (kinds == {InitializeAccumulator, Load}
+                  and admission.initialization_configuration == INITIALIZATION_WITH_STAGING)
         if not selected or kinds not in (
             {Load},
             {Preload, Compute},
             {InitializeAccumulator},
             {Store},
             {TiledIntegerStore},
-        ):
+        ) and not staged:
             raise ValueError("retained epoch must contain only staging, paired computation, initialization or readout")
 
         def count(site):
@@ -2092,9 +2110,12 @@ def verify_dense_retained_reduction(
                 for a, b in zip(selected[::2], selected[1::2], strict=True)
             ):
                 raise ValueError("retained reduction must not split or overwrite a physical preload/compute pair")
-        elif kinds == {InitializeAccumulator}:
-            if sum(count(s) for s in selected) > admission.max_issued_initializations:
+        elif kinds == {InitializeAccumulator} or staged:
+            if (sum(count(s) for s in selected if type(s.operation) is InitializeAccumulator)
+                    > admission.max_issued_initializations):
                 raise ValueError("retained initializer exceeds its selected completion budget")
+            if any(type(s.operation) is Load and s.operation.role not in ("lhs", "weight") for s in selected):
+                raise ValueError("retained staging has an unknown source role")
             for index, a in enumerate(selected):
                 for b in selected[index:]:
                     disjoint(a, b, outer)
@@ -2109,7 +2130,7 @@ def verify_dense_retained_reduction(
             dict(
                 compute_pairs=pairs,
                 future_or_initial_loads=loads,
-                initialization=kinds == {InitializeAccumulator},
+                initialization=InitializeAccumulator in kinds,
                 readout=bool(kinds & {Store, TiledIntegerStore}),
                 readout_commands=sum(count(s) for s in selected) if kinds & {Store, TiledIntegerStore} else 0,
                 issue_order=tuple(type(s.operation).__name__ for s in selected),

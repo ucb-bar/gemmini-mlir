@@ -23,6 +23,15 @@ def compile_buffer(buffer, *, symbol="kernel_entry"):
         cb = declare_logical_pointer_abi(cb)
     ctx = EmissionContext(cb, symbol)
     if cb.get("params", {}).get("address_space_boundary"):
+        # Entry fence + FLUSH stay unconditional. The fence orders the caller's
+        # ordinary CPU stores to the input buffers before accelerator DMA reads
+        # (the call ABI does not promise a caller-side fence). FLUSH (funct 7)
+        # invalidates the accelerator's own address-translation cache: the
+        # consumed RTL facts record a `dma_tlb` interface (module FrontendTLB)
+        # and the system model derives "device translates host addresses"; no
+        # consumed fact records bare/identity translation (satp/privilege) for
+        # the deployed harness, and the ordering facts give FLUSH no ordering
+        # row, so neither it nor the schedules' following fence is elided.
         from .isa import flush
         ctx.fence()
         ctx.emit(*flush())

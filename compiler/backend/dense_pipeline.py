@@ -210,6 +210,10 @@ def _retained_schedule(m,k,n,bias,column_scales,segmented,geometry,storage_split
         # retained owner; every later consumer rechecks under its admission.
         result,initializer_receipt=_batch_initializers(result,p,block,r,s,a,law)
         law=result.admission
+        if initializer_receipt.get('applied') and initializer_staging_selection()=='merge':
+            result,staging_receipt=_merge_initializer_staging(result,p,block,r,s,a,law)
+            law=result.admission
+            initializer_receipt=dict(initializer_receipt,staging=staging_receipt)
     if ready_readout:
         from .dense_ready import admit_causal_readout
         result=admit_causal_readout(result,p,block,r,s,a)
@@ -232,6 +236,38 @@ def _retained_schedule(m,k,n,bias,column_scales,segmented,geometry,storage_split
 def _initializer_batch_selection():
     return knob('DENSE_INITIALIZER_BATCH',default='off',values=('off','on'),
                 root=Path(__file__).resolve().parents[1])
+
+
+def initializer_staging_selection():
+    return knob('DENSE_INITIALIZER_STAGING',default='off',values=('off','merge'),
+                root=Path(__file__).resolve().parents[1])
+
+
+def _merge_initializer_staging(result,problem,block,resources,storage,adapter,law):
+    """Share each batched initializer epoch's drain with the adjacent operand staging.
+
+    Applies only after initializer batching (ACC tiles proven pairwise disjoint)
+    and before causal readout. Bias move-ins (load channel 2 into ACC) and LHS/RHS
+    staging (channels 0/1 into scratchpad) are all load-queue transfers whose
+    per-channel load state is set once at entry and captured in issue order (the
+    same snapshot premise both original laws already name); their destinations
+    are distinct memories, proven disjoint by the retained verifier. The epoch's
+    full drain still precedes every compute/readout consumer. No compute,
+    readout or completion is crossed; one drain per merged pair disappears.
+    """
+    from merlin.compile.scheduling.dense_panel_pipeline import INITIALIZATION_WITH_STAGING
+    from merlin.compile.scheduling.dense_panel_readout import merge_dense_initializer_staging
+    selected=replace(law,initialization_configuration=INITIALIZATION_WITH_STAGING)
+    merged,receipt=merge_dense_initializer_staging(result,problem,block,resources,storage,adapter,
+        selected,static_budget=128,timeout_ms=30000)
+    if not receipt['applied']:
+        return result,receipt
+    receipt=dict(receipt,source_kernel_sha256=result.kernel.digest(),kernel_sha256=merged.kernel.digest(),
+        dynamic_epoch_drains_before=result.realization['dynamic_epoch_drains'],
+        dynamic_epoch_drains_after=merged.realization['dynamic_epoch_drains'],
+        admission=dict(initialization_configuration=INITIALIZATION_WITH_STAGING),
+        completion='one full drain after initializers and adjacent operand staging, before any compute/readout')
+    return merged,receipt
 
 
 def _batch_initializers(result,problem,block,resources,storage,adapter,law):

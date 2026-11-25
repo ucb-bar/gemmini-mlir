@@ -473,6 +473,14 @@
       ],
       "mechanism": "pointwise_convolution_strided_gather",
       "note": "Route an unpadded non-unit-stride 1x1 convolution to a dense GEMM whose LHS rows are the sampled input pixels (one strided-row move-in per exact affine run; 16-row tiles may span output rows) before channel phases/horizontal/ordinary convolution when its pixels need strictly fewer DIM-row passes than output-row-bounded convolution tiles. Every LHS load of the final dense schedule is verified element-exactly against the source projection before emission; a refusal keeps the incumbent route."
+    },
+    "DENSE_INITIALIZER_STAGING": {
+      "values": [
+        "off",
+        "merge"
+      ],
+      "mechanism": "checked_initializer_epoch_shared_with_adjacent_operand_staging",
+      "note": "After DENSE_INITIALIZER_BATCH, a pure batched-initializer epoch and the immediately following pure LHS/RHS staging epoch share one drain (disjoint ACC/scratchpad destinations proved; no compute or readout crossed)."
     }
   }
 }

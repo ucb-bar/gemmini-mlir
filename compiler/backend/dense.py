@@ -64,14 +64,19 @@ def _schedule(m,k,n,bias,column_scales=False):
     return schedule_compact_dense(p,r,s,_adapter(),name='dense',dtypes=('i8','i8','i32'),static_budget=128,external_buffers_disjoint=True,verification_timeout_ms=2000,bias_source=DenseBiasSource(n,'i32') if bias else None)
 
 
-def _initializers_drained(kernel):
+def _initializers_drained(kernel,staging=False):
     """Every bias initializer lies in a drained epoch holding only initializers.
 
     Walks the exact emitted counted program. The epoch's final full drain then
     completes each move-in before any staging, compute or readout command.
+    With ``staging`` (DENSE_INITIALIZER_STAGING=merge) the epoch may also hold
+    pure operand move-ins (no compute or readout); the same drain precedes
+    every consumer of either.
     """
     from merlin.sched.ir import Loop
     drain='merlin_dense_panel_drain'
+    allowed=({'gemmini_bias_mvin','gemmini_mvin_lhs','gemmini_mvin_weight'} if staging
+             else {'gemmini_bias_mvin'})
     found=[]
     def calls(body):
         for s in body:
@@ -85,7 +90,7 @@ def _initializers_drained(kernel):
                 tail=s.body[-1] if s.body else None
                 if type(tail) is Call and tail.instr==drain:
                     content=[c.instr for c in calls(s.body[:-1])]
-                    if not walk(s.body[:-1],bool(content) and all(i=='gemmini_bias_mvin' for i in content)):
+                    if not walk(s.body[:-1],bool(content) and all(i in allowed for i in content)):
                         return False
                 elif not walk(s.body,pure):
                     return False
@@ -206,7 +211,9 @@ def lower_dense(ctx,lhs,rhs,dst,*,m,k,n,attributes=None,lhs_gather=None):
     if bias and not accumulator_init and advanced:
         from .dense_pipeline import _initializer_batch_selection
         if _initializer_batch_selection()=='on':
-            initializer_drained=_initializers_drained(schedule.kernel)
+            from .dense_pipeline import initializer_staging_selection
+            initializer_drained=_initializers_drained(schedule.kernel,
+                staging=initializer_staging_selection()=='merge')
     if lhs_gather is not None:
         # Before any command: every LHS load instance of this final schedule
         # must project each element onto its exact source coordinate.
