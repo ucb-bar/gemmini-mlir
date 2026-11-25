@@ -10,7 +10,7 @@ from dataclasses import asdict
 from hashlib import sha256
 
 from merlin.compile.scheduling.convolution_output_groups import (
-    ConvolutionOutputGroup, ConvolutionSegmentedOutputGroup,
+    ConvolutionOutputGroup, ConvolutionPipelinedOutputGroup, ConvolutionSegmentedOutputGroup,
 )
 from . import isa
 from .column_batches import _admission
@@ -68,7 +68,10 @@ class _Terminal:
 
 class UniformConvolutionStores:
     def __init__(self,prepared,dtype):
-        if type(prepared.group) not in (ConvolutionOutputGroup, ConvolutionSegmentedOutputGroup):
+        if type(prepared.group) not in (ConvolutionOutputGroup, ConvolutionSegmentedOutputGroup,
+                                        ConvolutionPipelinedOutputGroup) or (
+                type(prepared.group) is ConvolutionPipelinedOutputGroup
+                and prepared.group.accumulator_buffers != 1):
             raise ValueError('uniform stores require the original complete output group')
         prepared.group.__post_init__()
         self.prepared,self.dtype=prepared,dtype

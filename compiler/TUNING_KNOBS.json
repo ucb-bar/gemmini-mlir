@@ -397,6 +397,15 @@
       "mechanism": "k_segmented_resident_spatial_convolution_panels",
       "note": "off keeps complete-K panels; drain/overlap admit ACC-resident partial sums with single/double-buffered K segments when requested bytes fall"
     },
+    "CONV_SPATIAL_PIPELINE": {
+      "values": [
+        "off",
+        "inputs",
+        "groups"
+      ],
+      "mechanism": "checked_double_buffered_spatial_convolution_pipeline",
+      "note": "Complete-K spatial panels: inputs alternates two activation windows so each input preparation overlaps the previous step's compute (original drains kept); groups also alternates two accumulator copies between spatial groups, drops per-group drains and issues group g's uniform stores after group g+1's row blocks. Requested bytes unchanged."
+    },
     "DENSE_INPUT_PIPELINE": {
       "values": [
         "off",

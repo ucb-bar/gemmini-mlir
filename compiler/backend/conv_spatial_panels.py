@@ -384,12 +384,34 @@ def lower(ctx, ifm, rhs, dst, attributes, *, physical_views=None, allow_wide=Fal
                 root=Path(__file__).resolve().parent.parent)=='block64')
         if k_segments is not None:
             prepared=replace(prepared,group=k_segments.group,epoch=k_segments.epoch)
+    pipeline_choice=knob('CONV_SPATIAL_PIPELINE',default='off',values=('off','inputs','groups'),
+        root=Path(__file__).resolve().parent.parent)
+    pipeline=None
+    if pipeline_choice!='off' and k_segments is None:
+        # Same input-preparation and uniform-store choices as the incumbent;
+        # selection is the general bytes/drains/serialized-preparation rule.
+        from .conv_spatial_pipeline import plan_spatial_pipeline
+        from .conv_uniform_stores import prepare_uniform_stores
+        uniform_ok=(knob('CONV_UNIFORM_STORES',default='off',values=('off','batched'),
+            root=Path(__file__).resolve().parent.parent)=='batched'
+            and prepare_uniform_stores(prepared,ctx.spec(dst)['dtype']) is not None)
+        pipeline=plan_spatial_pipeline(prepared,mode=pipeline_choice,
+            input_blocks=knob('CONV_INPUT_TRANSFERS',default='primitive',values=('primitive','block64'),
+                root=Path(__file__).resolve().parent.parent)=='block64',
+            uniform_stores=uniform_ok)
+        if pipeline is not None:
+            prepared=replace(prepared,group=pipeline.group,epoch=pipeline.epoch)
     uniform_choice=knob('CONV_UNIFORM_STORES',default='off',values=('off','batched'),
         root=Path(__file__).resolve().parent.parent)
     uniform_stores=None
+    pipelined_stores=None
     if uniform_choice=='batched':
         from .conv_uniform_stores import prepare_uniform_stores
-        uniform_stores=prepare_uniform_stores(prepared,ctx.spec(dst)['dtype'])
+        if pipeline is not None and pipeline.mode=='groups':
+            from .conv_spatial_pipeline import PipelinedUniformStores
+            pipelined_stores=PipelinedUniformStores(prepared,ctx.spec(dst)['dtype'])
+        else:
+            uniform_stores=prepare_uniform_stores(prepared,ctx.spec(dst)['dtype'])
     source_choice=knob('CONV_SOURCE_COORDINATES',default='primitive',
         values=('primitive','output_axes'),root=Path(__file__).resolve().parent.parent)
     source_coordinates=None
@@ -460,7 +482,13 @@ def lower(ctx, ifm, rhs, dst, attributes, *, physical_views=None, allow_wide=Fal
                 uniform_columns=prepared.uniform_columns)
         else:raise ValueError('unknown spatial convolution effect '+kind)
     store_group=None if uniform_stores is None else lambda outputs:uniform_stores.emit(ctx,dst,outputs)
-    if k_segments is None:
+    if pipeline is not None:
+        from .conv_spatial_pipeline import emit_spatial_pipeline
+        store_batch=None if pipelined_stores is None else (
+            lambda outputs,row_block,buffer:pipelined_stores.emit(ctx,dst,outputs,row_block,buffer))
+        receipt=emit_spatial_pipeline(prepared,pipeline,builder,emit,lambda kind,fields:ctx.fence(),
+            transfer_plans,input_plan,source_coordinates,store_group,store_batch)
+    elif k_segments is None:
         receipt=_emit(prepared,builder,emit,lambda kind,fields:ctx.fence(),transfer_plans,input_plan,source_coordinates,
             store_group)
     else:
@@ -468,7 +496,8 @@ def lower(ctx, ifm, rhs, dst, attributes, *, physical_views=None, allow_wide=Fal
         receipt=emit_k_segments(prepared,builder,emit,lambda kind,fields:ctx.fence(),transfer_plans,input_plan,
             source_coordinates,store_group,mode=k_segments.mode)
     ctx.fence()
-    spatial_realization=spatial_epoch.realization if spatial_epoch is not None and k_segments is None else None
+    spatial_realization=(spatial_epoch.realization if spatial_epoch is not None and k_segments is None
+        and pipeline is None else None)
     if uniform_stores is not None and spatial_realization is not None:
         spatial_realization=dict(spatial_realization,
             readout='exact identical CONFIG_ST store group; selected same-queue completion; original group-end drain',
@@ -491,6 +520,11 @@ def lower(ctx, ifm, rhs, dst, attributes, *, physical_views=None, allow_wide=Fal
         rhs_block_transfers=[v.realization for v in transfer_plans.values()if v is not None]
             if k_segments is None else
             [x.realization for v in transfer_plans.values()if v is not None for x in v])
+    if pipeline_choice!='off':
+        receipt['spatial_pipeline_selection']=pipeline_choice
+        receipt['spatial_pipeline']=pipeline.realization if pipeline is not None else None
+        if pipelined_stores is not None:
+            receipt['uniform_stores']=pipelined_stores.report
     if segment_choice!='off':
         receipt['k_segment_selection']=segment_choice
         receipt['k_segments']=k_segments.realization if k_segments is not None else None

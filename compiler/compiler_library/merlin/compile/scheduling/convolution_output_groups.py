@@ -156,6 +156,117 @@ class ConvolutionSegmentedOutputGroup:
         return (row_block * active + column_block) * self.panel.tile
 
 
+@dataclass(frozen=True)
+class ConvolutionPipelinedOutputGroup:
+    """Complete-K output group with alternating input and accumulator windows.
+
+    The resident RHS panel is the original complete-K panel. Below it,
+    ``lhs_buffers`` disjoint activation windows of ``lhs_buffer_rows`` rows
+    alternate between consecutive input preparations, so a preparation never
+    overwrites the window its immediately preceding consumer reads; reuse of a
+    window two preparations later is ordered by the selected local WAR law.
+    ``accumulator_buffers`` disjoint copies of the original group's M x N
+    accumulator tiles alternate between consecutive spatial groups; reuse two
+    groups later is ordered by the selected accumulator RAW/WAR/WAW laws. Every
+    output tile still owns one accumulator tile for its complete original
+    reduction. Row blocks share the activation windows (one preparation is
+    consumed before the next is issued), matching the original accessor
+    ``lhs_row(0)``.
+    """
+
+    panel: ConvolutionResidentPanel
+    row_blocks: int
+    lhs_buffer_rows: int
+    lhs_buffers: int = 2
+    accumulator_buffers: int = 1
+    output_rows: int = 1
+
+    def __post_init__(self):
+        if type(self.panel) is not ConvolutionResidentPanel:
+            raise ValueError("original complete resident panel required")
+        self.panel.__post_init__()
+        tile = self.panel.tile
+        if (
+            any(type(v) is not int for v in (self.row_blocks, self.lhs_buffer_rows, self.lhs_buffers,
+                                             self.accumulator_buffers, self.output_rows))
+            or self.row_blocks <= 0
+            or not 0 < self.output_rows <= self.row_blocks
+            or self.lhs_buffers not in (1, 2)
+            or self.accumulator_buffers not in (1, 2)
+            or self.lhs_buffer_rows <= 0
+            or self.lhs_buffer_rows % tile
+            or self.lhs_buffers * self.lhs_buffer_rows > self.panel.rhs_base
+            or self.accumulator_buffers * self.row_blocks * self.panel.accumulator_rows
+            > self.panel.accumulator_capacity_rows
+        ):
+            raise ValueError("pipelined spatial/output group exceeds its disjoint operand or accumulator windows")
+        # Explicit injectivity of every (buffer, row block, column tile) for
+        # every admitted active column count, independently of the formula.
+        for active in range(1, self.panel.column_blocks + 1):
+            spans = []
+            for buffer in range(self.accumulator_buffers):
+                for row in range(self.row_blocks):
+                    for column in range(active):
+                        start = (buffer * self.row_blocks * self.panel.accumulator_rows
+                                 + (row * active + column) * tile)
+                        end = start + tile
+                        if end > self.panel.accumulator_capacity_rows or any(
+                                start < hi and lo < end for lo, hi in spans):
+                            raise ValueError("pipelined output group overlaps a live accumulator tile")
+                        spans.append((start, end))
+        spans = [(b * self.lhs_buffer_rows, (b + 1) * self.lhs_buffer_rows) for b in range(self.lhs_buffers)]
+        if any(hi > self.panel.rhs_base for _, hi in spans):
+            raise ValueError("pipelined input window overlaps the resident RHS panel")
+
+    def lhs_row(self, row_block):
+        if type(row_block) is not int or not 0 <= row_block < self.row_blocks:
+            raise ValueError("spatial tile exceeds its live output group")
+        return 0
+
+    def lhs_buffer_row(self, buffer):
+        if type(buffer) is not int or not 0 <= buffer < self.lhs_buffers:
+            raise ValueError("input window exceeds its admitted buffers")
+        return buffer * self.lhs_buffer_rows
+
+    def accumulator_row(self, row_block, column_block, *, active_column_blocks=None, buffer=0):
+        active = self.panel.column_blocks if active_column_blocks is None else active_column_blocks
+        if (
+            type(active) is not int
+            or not 0 < active <= self.panel.column_blocks
+            or type(column_block) is not int
+            or not 0 <= column_block < active
+            or type(buffer) is not int
+            or not 0 <= buffer < self.accumulator_buffers
+        ):
+            raise ValueError("column tile exceeds its live output group")
+        self.lhs_row(row_block)
+        return (buffer * self.row_blocks * self.panel.accumulator_rows
+                + (row_block * active + column_block) * self.panel.tile)
+
+
+def plan_convolution_pipelined_output_group(panel, pixels, *, max_row_blocks, lhs_buffer_rows,
+                                            lhs_buffers=2, accumulator_buffers=1):
+    """Bound a pipelined group by actual operand/accumulator capacity.
+
+    Returns ``None`` when the input windows do not fit below the resident
+    panel; the caller then keeps its original group. The live row extent is the
+    largest one not exceeding ``max_row_blocks`` whose accumulator buffers fit.
+    """
+    if type(panel) is not ConvolutionResidentPanel:
+        raise ValueError("original complete resident panel required")
+    panel.__post_init__()
+    if any(type(value) is not int or not 0 < value < 1 << 63
+           for value in (pixels, max_row_blocks, lhs_buffer_rows, lhs_buffers, accumulator_buffers)):
+        raise ValueError("positive bounded spatial extent and window counts required")
+    if lhs_buffers * lhs_buffer_rows > panel.rhs_base:
+        return None
+    blocks = min((pixels + panel.tile - 1) // panel.tile, max_row_blocks,
+                 panel.accumulator_capacity_rows // (accumulator_buffers * panel.accumulator_rows))
+    if blocks <= 0:
+        return None
+    return ConvolutionPipelinedOutputGroup(panel, blocks, lhs_buffer_rows, lhs_buffers, accumulator_buffers)
+
+
 def plan_convolution_segmented_output_group(panel, pixels, *, row_blocks):
     """Bind a segmented panel to the exact live M extent it was sized for.
 
