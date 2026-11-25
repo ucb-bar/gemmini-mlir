@@ -44,6 +44,27 @@ def _row_block_choice():
     return _choice('HORIZONTAL_ROW_BLOCKS',('1','capacity'))
 
 
+def _boundary_choice():
+    return _choice('HORIZONTAL_BOUNDARY_BATCH',('off','on'))
+
+
+def _boundary_plan(prepared):
+    """Packed boundary-column plan and its epoch law, or (None, None)."""
+    from .conv_epochs import epoch_admissions
+    from .conv_boundary_columns import plan_boundary_columns
+    from merlin.compile.scheduling.convolution_exploration import ConvolutionExplorationSource
+    p=prepared.original;w=p.window;ow=w.output_spatial[1]
+    end=prepared.first_column+prepared.panels.source.window.output_spatial[1]
+    columns=tuple(range(prepared.first_column))+tuple(range(end,ow))
+    if not columns:return None,None
+    source=ConvolutionExplorationSource(p,prepared.panels.column_intervals,p.identity)
+    _,epoch,_,ordering=epoch_admissions(source,_HARDWARE,_NUMERIC,
+        'horizontal-boundary-packed-columns-v1',complete_reduction=True)
+    plan=plan_boundary_columns(w,p.output_channels,prepared.panels.column_intervals,columns,
+        bias=p.bias,max_compute_pairs=epoch.max_compute_pairs)
+    return (plan,epoch) if plan is not None else (None,None)
+
+
 def _epoch(panels):
     from .conv_epochs import epoch_admissions
     from merlin.compile.scheduling.convolution_exploration import ConvolutionExplorationSource
@@ -307,7 +328,7 @@ def _emit_boundary(prepared,builder,lower,complete):
         complete('vertical_boundary_rhs_last_use',{})
 
 
-def _emit_complete(prepared, builder, lower, complete, before_store=None):
+def _emit_complete(prepared, builder, lower, complete, before_store=None, boundary=None):
     """Consume the flattened interior and the original boundary partitions."""
     from merlin.compile.scheduling.affine_gather_runs import (
         ConvolutionGatherRuns,emit_convolution_gather_runs,
@@ -336,11 +357,17 @@ def _emit_complete(prepared, builder, lower, complete, before_store=None):
         else:lower(kind,f)
     result=emit_horizontal_convolution_panels(panels,builder,interior,complete)
     end=prepared.first_column+iw
-    _emit_boundary(prepared,builder,lower,complete)
+    if boundary is None:
+        _emit_boundary(prepared,builder,lower,complete)
+    else:
+        from .conv_boundary_columns import emit_boundary_columns
+        plan,epoch=boundary
+        result=dict(result,boundary_batch=emit_boundary_columns(plan,builder,lower,complete,epoch=epoch))
     return dict(result,original_source_sha256=p.identity,
         original_output_hw=[oh,ow],interior_output_columns=[prepared.first_column,end],
         original_input_x=prepared.input_x,
-        boundary_transport='fixed original output X; M rows advance output Y; original SH*W*CI input stride',
+        boundary_transport=('fixed original output X; M rows advance output Y; original SH*W*CI input stride'
+            +('' if boundary is None else '; valid kernel-x span packed into reduction lanes')),
         boundary_rhs_rows=prepared.boundary_panel.rhs_rows,
         coverage='disjoint [0,first), [first,end), [end,OW) for every original batch/output row',
         input_embedding='original_x = interior_x + first*stride_w - pad_left',
@@ -352,6 +379,12 @@ def lower(ctx, ifm, rhs, dst, attributes):
     prepared=_prepare(ctx,ifm,rhs,dst,attributes)
     if prepared is None:return False
     panels,attrs,zero_seed=prepared.panels,prepared.attributes,prepared.zero_seed
+    boundary=None
+    if _boundary_choice()=='on':
+        # Packed, batched boundary columns, planned before any emission; an
+        # unplannable domain keeps the incumbent per-tap boundary path.
+        plan,boundary_epoch=_boundary_plan(prepared)
+        if plan is not None:boundary=(plan,boundary_epoch)
     p=panels.source;co=p.output_channels;fb=ctx.fb;control=FnBuilderControlAdapter(fb)
     bias,init=attrs.get('bias'),attrs.get('accumulator_init')
     grouped=None
@@ -452,7 +485,7 @@ def lower(ctx, ifm, rhs, dst, attributes):
         if grouped is not None:grouped['configured']=None
         ctx.fence()
     receipt=_emit_complete(prepared,control,emit,complete,
-        before_store=None if grouped is None else group_store)
+        before_store=None if grouped is None else group_store,boundary=boundary)
     ctx.fence()
     receipt=dict(receipt,mechanism='contiguous_horizontal_reduction_panels',
         physical_input_transfer='primitive-width affine row runs; vertical device zero source',

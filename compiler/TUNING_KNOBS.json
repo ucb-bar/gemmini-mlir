@@ -140,6 +140,14 @@
       "mechanism": "epilogue_store_path",
       "note": "Horizontal-convolution stores: one producer drain and one identical CONFIG_ST per store group, no per-store fences, original group last-use drain retained."
     },
+    "HORIZONTAL_BOUNDARY_BATCH": {
+      "values": [
+        "off",
+        "on"
+      ],
+      "mechanism": "checked_horizontal_convolution_panels",
+      "note": "Horizontal-convolution padding columns: pack each column's valid kernel-x span into the reduction lanes and stage an epoch-bounded row-tile group with one ready and one last-use drain."
+    },
     "CONV_CHANNEL_PHASES": {
       "values": [
         "off",
