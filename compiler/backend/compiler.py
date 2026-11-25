@@ -129,6 +129,33 @@ def compile_buffer(buffer, *, symbol="kernel_entry"):
                         from .pooling import lower_pool
                         lower_pool(ctx, dest, a["dst"], attrs)
                     continue
+            # Unpadded non-unit-stride 1x1 sources: the same row-pass rule
+            # over a dense GEMM whose LHS rows are the sampled input pixels,
+            # moved in per exact affine run (see pointwise_gather). A failed
+            # per-element gather verification raises before any command and
+            # keeps the remaining routes.
+            strided_gather = knob('POINTWISE_STRIDED_GATHER', default='off', values=('off', 'on'), root=Path(__file__).resolve().parent.parent)
+            if strided_gather == 'on':
+                from .pointwise_gather import prefers_strided_gather, lower_strided_gather
+                from .pointwise import pointwise_row_occupancy
+                if prefers_strided_gather(ctx, a["ifm"], rhs, dest, producer_attrs):
+                    emitted = len(ctx.emitted)
+                    try:
+                        receipt = lower_strided_gather(ctx, a["ifm"], rhs, dest, producer_attrs)
+                    except ValueError as exc:
+                        if len(ctx.emitted) != emitted:
+                            raise
+                        ctx.metadata.setdefault('pointwise_strided_gather_refusals', []).append(str(exc))
+                        receipt = None
+                    if receipt is not None:
+                        ctx.metadata.setdefault('pointwise_strided_gather_priority', []).append(dict(
+                            rule='dense M passes < convolution M passes (row tiles cannot cross an output row)',
+                            passes=dict(zip(('convolution', 'dense'), pointwise_row_occupancy(ctx, a["ifm"], producer_attrs))),
+                            source_view=receipt['dimensions']))
+                        if dest != a["dst"]:
+                            from .pooling import lower_pool
+                            lower_pool(ctx, dest, a["dst"], attrs)
+                        continue
             channel_phases = knob('CONV_CHANNEL_PHASES', default='off', values=('off', 'on'), root=Path(__file__).resolve().parent.parent)
             if channel_phases == 'on':
                 from .conv_channel_phases import lower as lower_channel_phases

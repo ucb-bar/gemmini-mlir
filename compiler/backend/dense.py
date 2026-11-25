@@ -97,7 +97,10 @@ def _initializers_drained(kernel):
     return walk(kernel.body,False) and bool(found)
 
 
-def lower_dense(ctx,lhs,rhs,dst,*,m,k,n,attributes=None):
+def lower_dense(ctx,lhs,rhs,dst,*,m,k,n,attributes=None,lhs_gather=None):
+    """``lhs_gather`` (optional) replaces only LHS addressing: its checked
+    projection maps each logical (m,k) element to a source element of ``lhs``
+    and must verify every LHS load of the final schedule before emission."""
     attrs=dict(attributes or {})
     fb=ctx.fb
     bias=attrs.get('bias')
@@ -130,6 +133,8 @@ def lower_dense(ctx,lhs,rhs,dst,*,m,k,n,attributes=None):
     column_geometry=per_column and uniform_columns is None
     if per_column and uniform_columns is None and column_route=='raw_reload':
         from .dense_column import lower_column_readout
+        if lhs_gather is not None:
+            raise ValueError('gathered LHS keeps mixed per-column readout on its incumbent route')
         receipt=lower_column_readout(ctx,lhs,rhs,dst,m=m,k=k,n=n,attributes=attrs)
         ctx.metadata.setdefault('dense_schedules',[]).append(receipt)
         return receipt
@@ -202,9 +207,13 @@ def lower_dense(ctx,lhs,rhs,dst,*,m,k,n,attributes=None):
         from .dense_pipeline import _initializer_batch_selection
         if _initializer_batch_selection()=='on':
             initializer_drained=_initializers_drained(schedule.kernel)
+    if lhs_gather is not None:
+        # Before any command: every LHS load instance of this final schedule
+        # must project each element onto its exact source coordinate.
+        lhs_gather.verify(schedule,m=int(m),k=int(k))
     ctx.fence()
     ctx.emit(*isa.config_ex(dataflow=1))
-    ctx.emit(*isa.config_ld(k,channel=0))
+    ctx.emit(*isa.config_ld(k if lhs_gather is None else lhs_gather.load_stride_bytes,channel=0))
     ctx.emit(*isa.config_ld(n,channel=1))
     if bias and not accumulator_init:
         ctx.emit(*isa.config_ld(0,channel=2,shrink=False))
@@ -213,6 +222,9 @@ def lower_dense(ctx,lhs,rhs,dst,*,m,k,n,attributes=None):
         ctx.emit(*uniform_store_command(attrs,n,attrs.get('output_dtype',ctx.spec(dst)['dtype'])))
     descriptor_columns=[None]
     def emit(instruction,a,metadata=None):
+        if lhs_gather is not None and instruction=='gemmini_mvin_lhs':
+            lhs_gather.emit(ctx,a)
+            return
         a={key:fb.const(value) if isinstance(value,int) else value for key,value in a.items()}
         if instruction=='merlin_dense_panel_drain':
             ctx.fence()
@@ -279,6 +291,8 @@ def lower_dense(ctx,lhs,rhs,dst,*,m,k,n,attributes=None):
         receipt['store_epochs']=store_epoch_report
     if accumulator_init:
         receipt['accumulator_initialization']={'source':accumulator_init,'layout':'row-major-i32','row_stride_bytes':n*4,'broadcast_bias_added':bool(bias)}
+    if lhs_gather is not None:
+        receipt['lhs_gather']=lhs_gather.verification
     receipt['requested_pipeline']=selection
     receipt['selected_pipeline']=realized_selection if advanced else 'compact'
     if refusal:

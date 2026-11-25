@@ -449,6 +449,14 @@
       ],
       "mechanism": "checked_disjoint_accumulator_initializer_epochs",
       "note": "Batch retained dense bias initializers into one drained epoch over the block's disjoint ACC tiles; the drain replaces the per-initializer fence."
+    },
+    "POINTWISE_STRIDED_GATHER": {
+      "values": [
+        "off",
+        "on"
+      ],
+      "mechanism": "pointwise_convolution_strided_gather",
+      "note": "Route an unpadded non-unit-stride 1x1 convolution to a dense GEMM whose LHS rows are the sampled input pixels (one strided-row move-in per exact affine run; 16-row tiles may span output rows) before channel phases/horizontal/ordinary convolution when its pixels need strictly fewer DIM-row passes than output-row-bounded convolution tiles. Every LHS load of the final dense schedule is verified element-exactly against the source projection before emission; a refusal keeps the incumbent route."
     }
   }
 }
