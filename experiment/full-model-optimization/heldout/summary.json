@@ -1,0 +1,382 @@
+{
+  "base_profile": "retained selected conv/pool backend",
+  "defined_cases": 30,
+  "done_errors": [
+    0,
+    0,
+    0
+  ],
+  "excluded_cases": {
+    "pw_incv3_17_768to192": "See preserved compile record",
+    "pw_mbv2_112_16to96": "See preserved compile record",
+    "pw_mbv2_14_576to96": "See preserved compile record"
+  },
+  "family_geomean": {
+    "conv3x3": 0.8522875359834727,
+    "gemm": 0.9530025694988499,
+    "pointwise": 0.5935317356393569,
+    "residual": 0.4757923466879774,
+    "stem": 0.6298692848092922
+  },
+  "fixed_profile": "compiler-combined-v3",
+  "geomean_fixed_over_base": 0.6968447160611755,
+  "measured_cases": 27,
+  "problems": [],
+  "protocol": {
+    "caution": "Single-kernel synthetic data, not end-to-end model quality. Three of30predeclared cases refused identically by both compilers. The old README launch-status header is stale; final parsed/status artifacts are used here.",
+    "order": "Alternating BASE-first/FIXED-first by case index",
+    "output_check": "Outputs<=64KiB checked elementwise; larger outputs use2048sampled elements plus a position-keyed full-buffer64bit hash. BASE/FIXED hash equality and warm/final equality required.",
+    "statistic": "Per-case median; geometric mean of FIXED/BASE median ratios across27valid changed cases",
+    "timed_calls": 5,
+    "warmup_calls": 1
+  },
+  "rows": [
+    {
+      "base_median": 9687850,
+      "base_min": 9649544,
+      "case": "c3_vgg_112x128_128",
+      "changed": true,
+      "family": "conv3x3",
+      "fixed_median": 8846289,
+      "fixed_min": 8822923,
+      "ratio": 0.9131323255417869,
+      "saved_cycles": 841561,
+      "status": "valid"
+    },
+    {
+      "base_median": 13742815,
+      "base_min": 13465682,
+      "case": "c3_vgg_224x64_64",
+      "changed": true,
+      "family": "conv3x3",
+      "fixed_median": 12127984,
+      "fixed_min": 12008117,
+      "ratio": 0.8824963444534472,
+      "saved_cycles": 1614831,
+      "status": "valid"
+    },
+    {
+      "base_median": 3991457,
+      "base_min": 3990974,
+      "case": "c3_vgg_14x512_512",
+      "changed": true,
+      "family": "conv3x3",
+      "fixed_median": 3547668,
+      "fixed_min": 3546150,
+      "ratio": 0.8888152872497437,
+      "saved_cycles": 443789,
+      "status": "valid"
+    },
+    {
+      "base_median": 2459691,
+      "base_min": 2459134,
+      "case": "c3_incv3_35x288_384_s2v",
+      "changed": true,
+      "family": "conv3x3",
+      "fixed_median": 1918880,
+      "fixed_min": 1918105,
+      "ratio": 0.7801305123285811,
+      "saved_cycles": 540811,
+      "status": "valid"
+    },
+    {
+      "base_median": 1722501,
+      "base_min": 1713572,
+      "case": "gemm_bert_ffn_up_128x768x3072",
+      "changed": true,
+      "family": "gemm",
+      "fixed_median": 1665209,
+      "fixed_min": 1657363,
+      "ratio": 0.966739061399674,
+      "saved_cycles": 57292,
+      "status": "valid"
+    },
+    {
+      "base_median": 1982227,
+      "base_min": 1982197,
+      "case": "gemm_bert_ffn_down_128x3072x768",
+      "changed": true,
+      "family": "gemm",
+      "fixed_median": 1832019,
+      "fixed_min": 1830970,
+      "ratio": 0.9242226041719742,
+      "saved_cycles": 150208,
+      "status": "valid"
+    },
+    {
+      "base_median": 2187203,
+      "base_min": 2185479,
+      "case": "gemm_vit_qkv_197x768x2304",
+      "changed": true,
+      "family": "gemm",
+      "fixed_median": 2118778,
+      "fixed_min": 2115910,
+      "ratio": 0.9687157524930242,
+      "saved_cycles": 68425,
+      "status": "valid"
+    },
+    {
+      "base_median": 313497,
+      "base_min": 313060,
+      "case": "c3_r18_56x64_s2_128",
+      "changed": true,
+      "family": "conv3x3",
+      "fixed_median": 291277,
+      "fixed_min": 291163,
+      "ratio": 0.9291221287604028,
+      "saved_cycles": 22220,
+      "status": "valid"
+    },
+    {
+      "base_median": 405270,
+      "base_min": 404651,
+      "case": "c3_r18_28x128_s2_256",
+      "changed": true,
+      "family": "conv3x3",
+      "fixed_median": 389116,
+      "fixed_min": 388062,
+      "ratio": 0.9601401534779282,
+      "saved_cycles": 16154,
+      "status": "valid"
+    },
+    {
+      "base_median": 294762,
+      "base_min": 294615,
+      "case": "c3_7x256_256",
+      "changed": true,
+      "family": "conv3x3",
+      "fixed_median": 215479,
+      "fixed_min": 214286,
+      "ratio": 0.7310270659040174,
+      "saved_cycles": 79283,
+      "status": "valid"
+    },
+    {
+      "base_median": 389145,
+      "base_min": 389144,
+      "case": "c3_incv3_35x64_96",
+      "changed": true,
+      "family": "conv3x3",
+      "fixed_median": 353017,
+      "fixed_min": 353009,
+      "ratio": 0.9071605699674928,
+      "saved_cycles": 36128,
+      "status": "valid"
+    },
+    {
+      "base_median": 277314,
+      "base_min": 275862,
+      "case": "c3_incv3_17x192_320_s2v",
+      "changed": true,
+      "family": "conv3x3",
+      "fixed_median": 215570,
+      "fixed_min": 214931,
+      "ratio": 0.7773498633318188,
+      "saved_cycles": 61744,
+      "status": "valid"
+    },
+    {
+      "base_median": 533723,
+      "base_min": 533663,
+      "case": "c3_googlenet_28x96_128",
+      "changed": true,
+      "family": "conv3x3",
+      "fixed_median": 420059,
+      "fixed_min": 419983,
+      "ratio": 0.7870355971168564,
+      "saved_cycles": 113664,
+      "status": "valid"
+    },
+    {
+      "base_median": 585448,
+      "base_min": 582808,
+      "case": "stem_mbv2_224_3x3s2_32",
+      "changed": true,
+      "family": "stem",
+      "fixed_median": 394810,
+      "fixed_min": 394656,
+      "ratio": 0.6743724464000219,
+      "saved_cycles": 190638,
+      "status": "valid"
+    },
+    {
+      "base_median": 1031335,
+      "base_min": 1013082,
+      "case": "stem_incv3_299_3x3s2v_32",
+      "changed": true,
+      "family": "stem",
+      "fixed_median": 773049,
+      "fixed_min": 753960,
+      "ratio": 0.7495614906892523,
+      "saved_cycles": 258286,
+      "status": "valid"
+    },
+    {
+      "base_median": 1359108,
+      "base_min": 1358033,
+      "case": "stem_96_5x5s1_64",
+      "changed": true,
+      "family": "stem",
+      "fixed_median": 671890,
+      "fixed_min": 671037,
+      "ratio": 0.49436100736659633,
+      "saved_cycles": 687218,
+      "status": "valid"
+    },
+    {
+      "base_median": 141855,
+      "base_min": 141410,
+      "case": "pw_mbv2_112_32to16",
+      "changed": true,
+      "family": "pointwise",
+      "fixed_median": 117807,
+      "fixed_min": 116376,
+      "ratio": 0.8304747805858095,
+      "saved_cycles": 24048,
+      "status": "valid"
+    },
+    {
+      "base_median": 129668,
+      "base_min": 128839,
+      "case": "pw_mbv2_56_144to24",
+      "changed": true,
+      "family": "pointwise",
+      "fixed_median": 117767,
+      "fixed_min": 115005,
+      "ratio": 0.9082194527562698,
+      "saved_cycles": 11901,
+      "status": "valid"
+    },
+    {
+      "base_median": 238642,
+      "base_min": 238416,
+      "case": "pw_mbv2_7_960to320",
+      "changed": true,
+      "family": "pointwise",
+      "fixed_median": 107082,
+      "fixed_min": 107007,
+      "ratio": 0.44871397323187034,
+      "saved_cycles": 131560,
+      "status": "valid"
+    },
+    {
+      "base_median": 347335,
+      "base_min": 345207,
+      "case": "pw_mbv2_7_320to1280",
+      "changed": true,
+      "family": "pointwise",
+      "fixed_median": 144890,
+      "fixed_min": 143290,
+      "ratio": 0.4171477104236544,
+      "saved_cycles": 202445,
+      "status": "valid"
+    },
+    {
+      "base_median": 102722,
+      "base_min": 102666,
+      "case": "pw_incv3_35_192to64",
+      "changed": true,
+      "family": "pointwise",
+      "fixed_median": 91122,
+      "fixed_min": 91082,
+      "ratio": 0.8870738498082202,
+      "saved_cycles": 11600,
+      "status": "valid"
+    },
+    {
+      "base_median": 103663,
+      "base_min": 103663,
+      "case": "pw_r18_56_64to128_s2",
+      "changed": true,
+      "family": "pointwise",
+      "fixed_median": 50418,
+      "fixed_min": 50414,
+      "ratio": 0.48636446948284345,
+      "saved_cycles": 53245,
+      "status": "valid"
+    },
+    {
+      "base_median": 113209,
+      "base_min": 113194,
+      "case": "pw_r18_14_256to512_s2",
+      "changed": true,
+      "family": "pointwise",
+      "fixed_median": 48227,
+      "fixed_min": 48227,
+      "ratio": 0.42599969967052087,
+      "saved_cycles": 64982,
+      "status": "valid"
+    },
+    {
+      "base_median": 3115774,
+      "base_min": 3107700,
+      "case": "res_112x112x96_relu",
+      "changed": true,
+      "family": "residual",
+      "fixed_median": 2124948,
+      "fixed_min": 2031629,
+      "ratio": 0.6819968328896768,
+      "saved_cycles": 990826,
+      "status": "valid"
+    },
+    {
+      "base_median": 731335,
+      "base_min": 728245,
+      "case": "res_35x35x320_relu",
+      "changed": true,
+      "family": "residual",
+      "fixed_median": 388435,
+      "fixed_min": 380847,
+      "ratio": 0.5311314240395988,
+      "saved_cycles": 342900,
+      "status": "valid"
+    },
+    {
+      "base_median": 80342,
+      "base_min": 80342,
+      "case": "res_56x56x24_linear",
+      "changed": true,
+      "family": "residual",
+      "fixed_median": 30375,
+      "fixed_min": 30202,
+      "ratio": 0.37807124542580467,
+      "saved_cycles": 49967,
+      "status": "valid"
+    },
+    {
+      "base_median": 53588,
+      "base_min": 53588,
+      "case": "res_14x14x256_relu",
+      "changed": true,
+      "family": "residual",
+      "fixed_median": 20053,
+      "fixed_min": 20053,
+      "ratio": 0.3742069119952228,
+      "saved_cycles": 33535,
+      "status": "valid"
+    }
+  ],
+  "schema": "merlin.release.heldout_summary.v1",
+  "source_records": [
+    {
+      "artifact": "heldout-v1/firesim-v1/parsed.json",
+      "bytes": 7640,
+      "sha256": "aad70fe5a2ae8192592f71b757fecc1cc792db1bc6ede5a2c5bcaa59d6b9c7d3"
+    },
+    {
+      "artifact": "heldout-v1/cases.json",
+      "bytes": 15881,
+      "sha256": "c29260df2f47a5f7f638f74dbc6ac3ed1c5932e5bc8e26d60ff7775ca5a34e51"
+    },
+    {
+      "artifact": "heldout-v1/compile.json",
+      "bytes": 49263,
+      "sha256": "7ba470a1892dd8d092187d5991525a732ea5ee99f21ed9edf358a426b5c65d1a"
+    },
+    {
+      "artifact": "heldout-v1/firesim-v1/status.json",
+      "bytes": 6424,
+      "sha256": "408d7a907544153dc705790a53d5e4b2d983fdbb87eb588e60dc7514a596ddf3"
+    }
+  ]
+}

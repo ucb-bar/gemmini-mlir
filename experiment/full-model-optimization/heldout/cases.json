@@ -1,0 +1,1022 @@
+{
+  "cases": [
+    {
+      "acc_scale": 0.00030517578125,
+      "bias_shift": 15,
+      "family": "conv3x3",
+      "id": "c3_r18_56x64_s2_128",
+      "input_shape": [
+        1,
+        56,
+        56,
+        64
+      ],
+      "kernel": [
+        3,
+        3,
+        64,
+        128
+      ],
+      "macs": 57802752,
+      "note": "",
+      "op": "conv2d",
+      "output_shape": [
+        1,
+        28,
+        28,
+        128
+      ],
+      "padding": [
+        1,
+        1,
+        1,
+        1
+      ],
+      "relu": true,
+      "source": "ResNet-18/34 layer2.0.conv1",
+      "stride": [
+        2,
+        2
+      ]
+    },
+    {
+      "acc_scale": 0.00030517578125,
+      "bias_shift": 15,
+      "family": "conv3x3",
+      "id": "c3_r18_28x128_s2_256",
+      "input_shape": [
+        1,
+        28,
+        28,
+        128
+      ],
+      "kernel": [
+        3,
+        3,
+        128,
+        256
+      ],
+      "macs": 57802752,
+      "note": "",
+      "op": "conv2d",
+      "output_shape": [
+        1,
+        14,
+        14,
+        256
+      ],
+      "padding": [
+        1,
+        1,
+        1,
+        1
+      ],
+      "relu": true,
+      "source": "ResNet-18/34 layer3.0.conv1",
+      "stride": [
+        2,
+        2
+      ]
+    },
+    {
+      "acc_scale": 0.000152587890625,
+      "bias_shift": 14,
+      "family": "conv3x3",
+      "id": "c3_vgg_14x512_512",
+      "input_shape": [
+        1,
+        14,
+        14,
+        512
+      ],
+      "kernel": [
+        3,
+        3,
+        512,
+        512
+      ],
+      "macs": 462422016,
+      "note": "",
+      "op": "conv2d",
+      "output_shape": [
+        1,
+        14,
+        14,
+        512
+      ],
+      "padding": [
+        1,
+        1,
+        1,
+        1
+      ],
+      "relu": true,
+      "source": "VGG-16 conv5_x",
+      "stride": [
+        1,
+        1
+      ]
+    },
+    {
+      "acc_scale": 0.000152587890625,
+      "bias_shift": 14,
+      "family": "conv3x3",
+      "id": "c3_7x256_256",
+      "input_shape": [
+        1,
+        7,
+        7,
+        256
+      ],
+      "kernel": [
+        3,
+        3,
+        256,
+        256
+      ],
+      "macs": 28901376,
+      "note": "",
+      "op": "conv2d",
+      "output_shape": [
+        1,
+        7,
+        7,
+        256
+      ],
+      "padding": [
+        1,
+        1,
+        1,
+        1
+      ],
+      "relu": true,
+      "source": "late-stage 7x7 3x3 at half ResNet-18 width",
+      "stride": [
+        1,
+        1
+      ]
+    },
+    {
+      "acc_scale": 0.00030517578125,
+      "bias_shift": 15,
+      "family": "conv3x3",
+      "id": "c3_incv3_35x64_96",
+      "input_shape": [
+        1,
+        35,
+        35,
+        64
+      ],
+      "kernel": [
+        3,
+        3,
+        64,
+        96
+      ],
+      "macs": 67737600,
+      "note": "",
+      "op": "conv2d",
+      "output_shape": [
+        1,
+        35,
+        35,
+        96
+      ],
+      "padding": [
+        1,
+        1,
+        1,
+        1
+      ],
+      "relu": true,
+      "source": "Inception-v3 Mixed_5b branch3x3dbl_2",
+      "stride": [
+        1,
+        1
+      ]
+    },
+    {
+      "acc_scale": 0.000152587890625,
+      "bias_shift": 14,
+      "family": "conv3x3",
+      "id": "c3_incv3_35x288_384_s2v",
+      "input_shape": [
+        1,
+        35,
+        35,
+        288
+      ],
+      "kernel": [
+        3,
+        3,
+        288,
+        384
+      ],
+      "macs": 287649792,
+      "note": "",
+      "op": "conv2d",
+      "output_shape": [
+        1,
+        17,
+        17,
+        384
+      ],
+      "padding": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "relu": true,
+      "source": "Inception-v3 Mixed_6a branch3x3 (valid, stride 2)",
+      "stride": [
+        2,
+        2
+      ]
+    },
+    {
+      "acc_scale": 0.00030517578125,
+      "bias_shift": 15,
+      "family": "conv3x3",
+      "id": "c3_incv3_17x192_320_s2v",
+      "input_shape": [
+        1,
+        17,
+        17,
+        192
+      ],
+      "kernel": [
+        3,
+        3,
+        192,
+        320
+      ],
+      "macs": 35389440,
+      "note": "",
+      "op": "conv2d",
+      "output_shape": [
+        1,
+        8,
+        8,
+        320
+      ],
+      "padding": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "relu": true,
+      "source": "Inception-v3 Mixed_7a branch3x3_2 (valid, stride 2)",
+      "stride": [
+        2,
+        2
+      ]
+    },
+    {
+      "acc_scale": 0.00030517578125,
+      "bias_shift": 15,
+      "family": "conv3x3",
+      "id": "c3_googlenet_28x96_128",
+      "input_shape": [
+        1,
+        28,
+        28,
+        96
+      ],
+      "kernel": [
+        3,
+        3,
+        96,
+        128
+      ],
+      "macs": 86704128,
+      "note": "",
+      "op": "conv2d",
+      "output_shape": [
+        1,
+        28,
+        28,
+        128
+      ],
+      "padding": [
+        1,
+        1,
+        1,
+        1
+      ],
+      "relu": true,
+      "source": "GoogLeNet inception_3a 3x3",
+      "stride": [
+        1,
+        1
+      ]
+    },
+    {
+      "acc_scale": 0.00030517578125,
+      "bias_shift": 15,
+      "family": "conv3x3",
+      "id": "c3_vgg_112x128_128",
+      "input_shape": [
+        1,
+        112,
+        112,
+        128
+      ],
+      "kernel": [
+        3,
+        3,
+        128,
+        128
+      ],
+      "macs": 1849688064,
+      "note": "",
+      "op": "conv2d",
+      "output_shape": [
+        1,
+        112,
+        112,
+        128
+      ],
+      "padding": [
+        1,
+        1,
+        1,
+        1
+      ],
+      "relu": true,
+      "source": "VGG-16 conv2_2",
+      "stride": [
+        1,
+        1
+      ]
+    },
+    {
+      "acc_scale": 0.00030517578125,
+      "bias_shift": 15,
+      "family": "conv3x3",
+      "id": "c3_vgg_224x64_64",
+      "input_shape": [
+        1,
+        224,
+        224,
+        64
+      ],
+      "kernel": [
+        3,
+        3,
+        64,
+        64
+      ],
+      "macs": 1849688064,
+      "note": "",
+      "op": "conv2d",
+      "output_shape": [
+        1,
+        224,
+        224,
+        64
+      ],
+      "padding": [
+        1,
+        1,
+        1,
+        1
+      ],
+      "relu": true,
+      "source": "VGG-16 conv1_2",
+      "stride": [
+        1,
+        1
+      ]
+    },
+    {
+      "acc_scale": 0.00244140625,
+      "bias_shift": 18,
+      "family": "stem",
+      "id": "stem_mbv2_224_3x3s2_32",
+      "input_shape": [
+        1,
+        224,
+        224,
+        3
+      ],
+      "kernel": [
+        3,
+        3,
+        3,
+        32
+      ],
+      "macs": 10838016,
+      "note": "",
+      "op": "conv2d",
+      "output_shape": [
+        1,
+        112,
+        112,
+        32
+      ],
+      "padding": [
+        1,
+        1,
+        1,
+        1
+      ],
+      "relu": true,
+      "source": "MobileNetV1/V2 stem",
+      "stride": [
+        2,
+        2
+      ]
+    },
+    {
+      "acc_scale": 0.00244140625,
+      "bias_shift": 18,
+      "family": "stem",
+      "id": "stem_incv3_299_3x3s2v_32",
+      "input_shape": [
+        1,
+        299,
+        299,
+        3
+      ],
+      "kernel": [
+        3,
+        3,
+        3,
+        32
+      ],
+      "macs": 19181664,
+      "note": "",
+      "op": "conv2d",
+      "output_shape": [
+        1,
+        149,
+        149,
+        32
+      ],
+      "padding": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "relu": true,
+      "source": "Inception-v3 Conv2d_1a (valid, stride 2)",
+      "stride": [
+        2,
+        2
+      ]
+    },
+    {
+      "acc_scale": 0.001220703125,
+      "bias_shift": 17,
+      "family": "stem",
+      "id": "stem_96_5x5s1_64",
+      "input_shape": [
+        1,
+        96,
+        96,
+        3
+      ],
+      "kernel": [
+        5,
+        5,
+        3,
+        64
+      ],
+      "macs": 44236800,
+      "note": "",
+      "op": "conv2d",
+      "output_shape": [
+        1,
+        96,
+        96,
+        64
+      ],
+      "padding": [
+        2,
+        2,
+        2,
+        2
+      ],
+      "relu": true,
+      "source": "5x5 3-channel stem (STL-10-sized input)",
+      "stride": [
+        1,
+        1
+      ]
+    },
+    {
+      "acc_scale": 0.001220703125,
+      "bias_shift": 17,
+      "family": "pointwise",
+      "id": "pw_mbv2_112_32to16",
+      "input_shape": [
+        1,
+        112,
+        112,
+        32
+      ],
+      "kernel": [
+        1,
+        1,
+        32,
+        16
+      ],
+      "macs": 6422528,
+      "note": "",
+      "op": "conv2d",
+      "output_shape": [
+        1,
+        112,
+        112,
+        16
+      ],
+      "padding": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "relu": false,
+      "source": "MobileNetV2 block1 projection (linear)",
+      "stride": [
+        1,
+        1
+      ]
+    },
+    {
+      "acc_scale": 0.00244140625,
+      "bias_shift": 18,
+      "family": "pointwise",
+      "id": "pw_mbv2_112_16to96",
+      "input_shape": [
+        1,
+        112,
+        112,
+        16
+      ],
+      "kernel": [
+        1,
+        1,
+        16,
+        96
+      ],
+      "macs": 19267584,
+      "note": "",
+      "op": "conv2d",
+      "output_shape": [
+        1,
+        112,
+        112,
+        96
+      ],
+      "padding": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "relu": true,
+      "source": "MobileNetV2 block2 expansion",
+      "stride": [
+        1,
+        1
+      ]
+    },
+    {
+      "acc_scale": 0.0006103515625,
+      "bias_shift": 16,
+      "family": "pointwise",
+      "id": "pw_mbv2_56_144to24",
+      "input_shape": [
+        1,
+        56,
+        56,
+        144
+      ],
+      "kernel": [
+        1,
+        1,
+        144,
+        24
+      ],
+      "macs": 10838016,
+      "note": "",
+      "op": "conv2d",
+      "output_shape": [
+        1,
+        56,
+        56,
+        24
+      ],
+      "padding": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "relu": false,
+      "source": "MobileNetV2 block3 projection (linear)",
+      "stride": [
+        1,
+        1
+      ]
+    },
+    {
+      "acc_scale": 0.00030517578125,
+      "bias_shift": 15,
+      "family": "pointwise",
+      "id": "pw_mbv2_14_576to96",
+      "input_shape": [
+        1,
+        14,
+        14,
+        576
+      ],
+      "kernel": [
+        1,
+        1,
+        576,
+        96
+      ],
+      "macs": 10838016,
+      "note": "",
+      "op": "conv2d",
+      "output_shape": [
+        1,
+        14,
+        14,
+        96
+      ],
+      "padding": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "relu": false,
+      "source": "MobileNetV2 14x14 projection to 96 (linear)",
+      "stride": [
+        1,
+        1
+      ]
+    },
+    {
+      "acc_scale": 0.00030517578125,
+      "bias_shift": 15,
+      "family": "pointwise",
+      "id": "pw_mbv2_7_960to320",
+      "input_shape": [
+        1,
+        7,
+        7,
+        960
+      ],
+      "kernel": [
+        1,
+        1,
+        960,
+        320
+      ],
+      "macs": 15052800,
+      "note": "",
+      "op": "conv2d",
+      "output_shape": [
+        1,
+        7,
+        7,
+        320
+      ],
+      "padding": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "relu": false,
+      "source": "MobileNetV2 last projection (linear)",
+      "stride": [
+        1,
+        1
+      ]
+    },
+    {
+      "acc_scale": 0.0006103515625,
+      "bias_shift": 16,
+      "family": "pointwise",
+      "id": "pw_mbv2_7_320to1280",
+      "input_shape": [
+        1,
+        7,
+        7,
+        320
+      ],
+      "kernel": [
+        1,
+        1,
+        320,
+        1280
+      ],
+      "macs": 20070400,
+      "note": "",
+      "op": "conv2d",
+      "output_shape": [
+        1,
+        7,
+        7,
+        1280
+      ],
+      "padding": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "relu": true,
+      "source": "MobileNetV2 final 1x1",
+      "stride": [
+        1,
+        1
+      ]
+    },
+    {
+      "acc_scale": 0.0006103515625,
+      "bias_shift": 16,
+      "family": "pointwise",
+      "id": "pw_incv3_35_192to64",
+      "input_shape": [
+        1,
+        35,
+        35,
+        192
+      ],
+      "kernel": [
+        1,
+        1,
+        192,
+        64
+      ],
+      "macs": 15052800,
+      "note": "",
+      "op": "conv2d",
+      "output_shape": [
+        1,
+        35,
+        35,
+        64
+      ],
+      "padding": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "relu": true,
+      "source": "Inception-v3 Mixed_5b branch1x1",
+      "stride": [
+        1,
+        1
+      ]
+    },
+    {
+      "acc_scale": 0.00030517578125,
+      "bias_shift": 15,
+      "family": "pointwise",
+      "id": "pw_incv3_17_768to192",
+      "input_shape": [
+        1,
+        17,
+        17,
+        768
+      ],
+      "kernel": [
+        1,
+        1,
+        768,
+        192
+      ],
+      "macs": 42614784,
+      "note": "",
+      "op": "conv2d",
+      "output_shape": [
+        1,
+        17,
+        17,
+        192
+      ],
+      "padding": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "relu": true,
+      "source": "Inception-v3 Mixed_6b branch1x1",
+      "stride": [
+        1,
+        1
+      ]
+    },
+    {
+      "acc_scale": 0.001220703125,
+      "bias_shift": 17,
+      "family": "pointwise",
+      "id": "pw_r18_56_64to128_s2",
+      "input_shape": [
+        1,
+        56,
+        56,
+        64
+      ],
+      "kernel": [
+        1,
+        1,
+        64,
+        128
+      ],
+      "macs": 6422528,
+      "note": "",
+      "op": "conv2d",
+      "output_shape": [
+        1,
+        28,
+        28,
+        128
+      ],
+      "padding": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "relu": false,
+      "source": "ResNet-18 layer2.0.downsample (stride-2 1x1)",
+      "stride": [
+        2,
+        2
+      ]
+    },
+    {
+      "acc_scale": 0.0006103515625,
+      "bias_shift": 16,
+      "family": "pointwise",
+      "id": "pw_r18_14_256to512_s2",
+      "input_shape": [
+        1,
+        14,
+        14,
+        256
+      ],
+      "kernel": [
+        1,
+        1,
+        256,
+        512
+      ],
+      "macs": 6422528,
+      "note": "",
+      "op": "conv2d",
+      "output_shape": [
+        1,
+        7,
+        7,
+        512
+      ],
+      "padding": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "relu": false,
+      "source": "ResNet-18 layer4.0.downsample (stride-2 1x1)",
+      "stride": [
+        2,
+        2
+      ]
+    },
+    {
+      "acc_scale": 0.6875,
+      "count": 1204224,
+      "family": "residual",
+      "id": "res_112x112x96_relu",
+      "note": "temp=MOVEMENT(acc_scale)(A); Y=RESIDUAL_ADD(temp,B)(+relu); timed as one pair",
+      "op": "scaled_residual_add",
+      "relu": true,
+      "source": "large activation (112x112x96), ReLU",
+      "tensor_shape": [
+        1,
+        112,
+        112,
+        96
+      ]
+    },
+    {
+      "acc_scale": 0.40625,
+      "count": 392000,
+      "family": "residual",
+      "id": "res_35x35x320_relu",
+      "note": "temp=MOVEMENT(acc_scale)(A); Y=RESIDUAL_ADD(temp,B)(+relu); timed as one pair",
+      "op": "scaled_residual_add",
+      "relu": true,
+      "source": "Inception-ResNet-v2 block35 (35x35x320), ReLU",
+      "tensor_shape": [
+        1,
+        35,
+        35,
+        320
+      ]
+    },
+    {
+      "acc_scale": 1.375,
+      "count": 75264,
+      "family": "residual",
+      "id": "res_56x56x24_linear",
+      "note": "temp=MOVEMENT(acc_scale)(A); Y=RESIDUAL_ADD(temp,B)(+relu); timed as one pair",
+      "op": "scaled_residual_add",
+      "relu": false,
+      "source": "MobileNetV2 block3 skip (56x56x24), no ReLU",
+      "tensor_shape": [
+        1,
+        56,
+        56,
+        24
+      ]
+    },
+    {
+      "acc_scale": 0.8125,
+      "count": 50176,
+      "family": "residual",
+      "id": "res_14x14x256_relu",
+      "note": "temp=MOVEMENT(acc_scale)(A); Y=RESIDUAL_ADD(temp,B)(+relu); timed as one pair",
+      "op": "scaled_residual_add",
+      "relu": true,
+      "source": "ResNet-18 layer3 skip (14x14x256), ReLU",
+      "tensor_shape": [
+        1,
+        14,
+        14,
+        256
+      ]
+    },
+    {
+      "acc_scale": 0.00030517578125,
+      "bias_shift": 15,
+      "family": "gemm",
+      "id": "gemm_bert_ffn_up_128x768x3072",
+      "k": 768,
+      "m": 128,
+      "macs": 301989888,
+      "n": 3072,
+      "note": "ReLU stands in for GELU",
+      "op": "matmul",
+      "relu": true,
+      "source": "BERT-base FFN up (seq 128)"
+    },
+    {
+      "acc_scale": 0.000152587890625,
+      "bias_shift": 14,
+      "family": "gemm",
+      "id": "gemm_bert_ffn_down_128x3072x768",
+      "k": 3072,
+      "m": 128,
+      "macs": 301989888,
+      "n": 768,
+      "note": "",
+      "op": "matmul",
+      "relu": false,
+      "source": "BERT-base FFN down (seq 128)"
+    },
+    {
+      "acc_scale": 0.00030517578125,
+      "bias_shift": 15,
+      "family": "gemm",
+      "id": "gemm_vit_qkv_197x768x2304",
+      "k": 768,
+      "m": 197,
+      "macs": 348585984,
+      "n": 2304,
+      "note": "",
+      "op": "matmul",
+      "relu": false,
+      "source": "ViT-B/16 fused QKV (197 tokens)"
+    }
+  ],
+  "data": "Deterministic splitmix64 words per tensor (seed = case index * 16 + tensor index); i8 = bytes of the words, bias = (int32)(low 32 bits) >> bias_shift. Same generator on device and host.",
+  "defined_utc": "2026-11-18 (before any compile)",
+  "rationale": {
+    "epilogues": "conv/GEMM: bias_add + acc_scale (+relu where the source network has one) -> i8; residual: MOVEMENT acc_scale (i8) then RESIDUAL_ADD (+relu) exactly as the ResNet provider scaled_residual_add branch.",
+    "excluded_exact_shapes": "ResNet-50 bottleneck 3x3 (56x56x64->64, 28x28x128->128, 14x14x256->256, 7x7x512->512), ResNet-50 1x1 and stride-2 1x1 shapes, ResNet-50 7x7 stem, ResNet-50 residual counts (802816, 401408, 200704, 100352), TinyLlama GEMMs (m128/m1 x k2048/5632). Checked mechanically against the ResNet provider interface files (byte-equality).",
+    "families": {
+      "conv3x3": "ResNet-18/34 basic-block strided 3x3, VGG-16 3x3 (incl. 224/112 full-resolution), Inception-v3 35x35/17x17 (non-power-of-two widths, valid stride-2 reductions), GoogLeNet 28x28 96->128, a 7x7x256 late-stage 3x3. Targets F4c (K-segmented panels) and L3 (pipelined spatial panels).",
+      "gemm": "Transformer GEMMs with large M and K: BERT-base FFN up/down (128x768x3072, 128x3072x768), ViT-B/16 QKV (197 tokens, M not a multiple of 16). Targets F3 (K-streamed dense family), F4a, L5.",
+      "pointwise": "MobileNetV2 expansion/projection 1x1 at 112/56/14/7 (16..1280 channels), Inception-v3 1x1 at 35/17, ResNet-18 stride-2 1x1 shortcuts. Targets F4b (unit-stride dense view), L1 (strided gather), F4a/L5.",
+      "residual": "Scaled i8 residual add (+/-ReLU) at Inception-ResNet, MobileNetV2, ResNet-18 sizes and one large 112x112x96 tensor. Targets F1 (batched movement) and L4 (tracked ordering).",
+      "stem": "3-channel stems: MobileNet 3x3/s2 224->112x32, Inception-v3 3x3/s2 valid 299->149x32, 5x5/s1 96x96x3->64. Targets F4d/L2 (horizontal row blocks, boundary batching)."
+    },
+    "purpose": "Held-out generality check of fair-fixes-v1 (F1-F4d, L1-L5, L3) on shapes not taken from ResNet-50 or TinyLlama. Fixed before compiling or measuring anything; no case is added, dropped or altered after seeing results (refusals/unchanged are reported, not replaced)."
+  },
+  "schema": "merlin.heldout.cases.v1"
+}
