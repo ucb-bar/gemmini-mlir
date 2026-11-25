@@ -1,32 +1,14 @@
-# Merlin refinement with Exo kernels
+# Full-model accelerator backend optimization
 
+This development branch contains the numerical fixes and general scheduling improvements evaluated after the paper's Exo-assisted compiler. It preserves the existing compiler defaults. Select a measured configuration explicitly using the [reproduction guide](compiler/benchmarks/full_models/README.md).
 
-This branch preserves the exact compiler submission used by experiment `CCA-EXO-R3`. It is an archival experiment version, with its original source under `compiler/` and its setup and results under `experiment/`.
+| Configuration | Measured workload | Complete-model FireSim cycles |
+| --- | --- | ---: |
+| combined-v3 | ResNet-50, original common controller | 42,161,644 |
+| full-v1 | TinyLlama, 128-token prefill and 32 greedy decode steps | 25,565,477,501 |
 
-| Item | Record |
-|---|---|
-| Experiment branch | `paper/refinement/exo-kernels-4plus4h` |
-| Original run | `/work/merlin/tasks/el4-grader-throughput-20261024/merlin/out/runs/gemmini/phase1/cca-coverage-20261029-cca-exo-r3` |
-| Source digest | `4994f7b478047decf473e8263f6246b493f5189f0fbfef70b921ba8f99b012f7` |
-| Source files | 1251 |
-| Paper revision | `24181ce016544dac2742825dbc401230ebb85100` |
+These are kernel-provider comparisons with the same original host controller and numerical program per model. They are separate from experiments that compile the full host program through Merlin. Each configuration has its own source inventory and results. The combined-v3 ResNet result does not establish a TinyLlama result for that configuration.
 
-Start with [the manifest](experiment/manifest.json), [experimental setup](experiment/setup.json), and [recorded metrics](experiment/metrics.json). The [measurement records](experiment/measurement-records.csv) retain image and cache-profile identities. [Selected master rows](experiment/selected-master-records.csv) preserve the original panel selection where it exists. Rows from different images are not silently pooled.
+The original paper compiler remains on `paper/refinement/exo-kernels-4plus4h`. Existing records directly under `experiment/` describe that historical compiler, not the modified compiler on this branch. New measurements and exact configuration inventories are under [experiment/full-model-optimization](experiment/full-model-optimization). Historical documents retained inside exported compiler snapshots are provenance records, not current release instructions.
 
-Verify the compiler bytes without executing it:
-
-```sh
-python3 experiment/verify_snapshot.py
-```
-
-The original `compiler/manifest.yaml` declares the compiler entrypoints. Shared imported code shipped within the frozen compiler is retained because it is part of the measured source identity. Additional captured generic-library dependencies, when available, are under `dependencies/`. The manifest pins the remaining evaluator and toolchain records. Reconstruction of a full execution environment remains part of the artifact package.
-
-The archived measurements are historical observations. No compiler, agent, simulator or FPGA experiment was rerun to prepare this branch. Construction-suite completion and the frozen 89-case kernel panel have different scopes. Read the setup and per-record statuses before interpreting an aggregate.
-
-## Run identity
-
-Original result ID: `CCA-EXO-R3`. Permanent measured-snapshot tag: `mlsys-paper-v1/refinement/exo-kernels-4plus4h`. This branch adds navigation metadata to that snapshot. Compiler and dependency trees and all saved measurements are unchanged. The tag retains the original complete commit.
-
-Names containing `4plus4h` mean four hours of seed construction followed by four additional hours of refinement. A `30min` suffix is the local study budget after its existing seed, not the cost of constructing the seed.
-
-See [the experiment index](https://github.com/ucb-bar/gemmini-mlir/tree/paper/index) for all original run IDs, paths, commits and source digests.
+No weights, reference tensors, private controllers, or large execution artifacts are included in this repository. The guide identifies required external inputs and their expected hashes. Functional Spike checks establish numerical behavior. Performance numbers above come from FireSim, not retired-instruction counts.
