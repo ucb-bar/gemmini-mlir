@@ -440,6 +440,14 @@
       "mechanism": "checked_disjoint_accumulator_elementwise_epochs",
       "note": "Batch standalone movement/residual/bias DMA tiles into capacity-bounded epochs of disjoint accumulator slots with one drain per load/store phase."
     },
+    "ELEMENTWISE_ORDERING": {
+      "values": [
+        "drained",
+        "tracked"
+      ],
+      "mechanism": "checked_tracked_accumulator_elementwise_epochs",
+      "note": "With ELEMENTWISE_BATCHES=on: tracked replaces the last-load->readout and readout->next-epoch drains by the selected record's tracked accumulator load/readout overlap waits (seed->accumulate drain kept) and packs dynamic accumulator rows by addition."
+    },
     "DENSE_TRAFFIC_FAMILY": {
       "values": [
         "off",

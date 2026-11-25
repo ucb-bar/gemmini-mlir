@@ -38,6 +38,34 @@ buffer that is the SAME buffer at the SAME base as an identity operand (in
 place ``Y == B``) stays exact. Partially overlapping (shifted) source/output
 storage is unsupported, exactly as for the serial schedule. A broadcast
 (``column``) operand that shares storage with the output is refused here.
+
+Tracked ordering (``ELEMENTWISE_ORDERING=tracked``; default ``drained`` keeps
+every epoch exactly as above). The selected ordering record states that the
+dispatch unit holds a younger MVOUT whose accumulator rows overlap an older
+MVIN/MVIN2/MVIN3 until that load completes, and a younger load overlapping an
+older MVOUT until that store completes (``cross_queue``: overlap
+``completion``, ``tracked``), with derived descriptor extents for all four
+classes. Two drains per epoch are then replaced by the explicit no-op
+boundary ``ew_tracked``::
+
+    all seed MVINs, drain, [all accumulating MVINs,] tracked, all MVOUTs, tracked
+
+i.e. the last load phase -> readout boundary and the readout -> next epoch
+boundary. The seed -> accumulate boundary stays a drain (same-queue loads
+release at issue and complete out of order). The caller's completion fence
+after the program closes the final epoch. The check below admits a tracked
+boundary only at those two places and only with the admitted record. Every
+remaining conflicting accumulator pair without a drain between them is then
+ordered by the hardware: a load before an overlapping readout (direct wait),
+a readout before an overlapping load (direct wait), and a load before an
+overlapping load of a LATER epoch through that tile's own readout, which the
+ownership proof places on the identical interval in between (load ->
+readout -> load, both waits on a non-empty overlap). DRAM: a later epoch's
+loads and an earlier epoch's readouts touch disjoint elements (injective
+output projection and the identity law), so same-base in-place aliasing is
+unaffected. Tracked programs also pack each dynamic accumulator descriptor as
+``word(row 0) + row``, which equals the masked field packing because the
+ownership proof bounds every row inside the 29-bit row field.
 """
 from __future__ import annotations
 
@@ -56,7 +84,11 @@ VALUES = ('off', 'on')
 LOADS = ('ew_load0', 'ew_load1')
 STORE = 'ew_store'
 DRAIN = 'ew_drain'
+TRACK = 'ew_tracked'
+BOUNDARIES = (DRAIN, TRACK)
 FIELDS = {'offset', 'row', 'rows', 'cols'}
+ORDER_KNOB = 'ELEMENTWISE_ORDERING'
+ORDER_VALUES = ('drained', 'tracked')
 
 
 class ElementwiseBatchError(ValueError):
@@ -72,6 +104,18 @@ def selection(attributes):
                      root=Path(__file__).resolve().parent.parent)
     if value not in VALUES:
         raise ElementwiseBatchError('ELEMENTWISE_BATCHES must be off or on')
+    return value
+
+
+def ordering_selection(attributes):
+    """Epoch boundary ordering for an ``on`` schedule; attribute overrides the knob."""
+    value = attributes.get('elementwise_ordering')
+    if value is None:
+        from merlin.compile.tuning_knobs import knob
+        value = knob(ORDER_KNOB, default='drained', values=ORDER_VALUES,
+                     root=Path(__file__).resolve().parent.parent)
+    if value not in ORDER_VALUES:
+        raise ElementwiseBatchError('ELEMENTWISE_ORDERING must be drained or tracked')
     return value
 
 
@@ -190,6 +234,11 @@ def _drains(body):
     return sum(o.extent * _drains(o.body) if isinstance(o, Loop) else int(o.instr == DRAIN) for o in body)
 
 
+def _boundaries(body):
+    return sum(o.extent * _boundaries(o.body) if isinstance(o, Loop) else int(o.instr in BOUNDARIES)
+               for o in body)
+
+
 def _substitute(body, values):
     def expr(e):
         if isinstance(e, Var):
@@ -221,12 +270,16 @@ def _batch_size(extent, count, statics, slots):
     return best[1]
 
 
-def batched_kernel(kernel, layout, *, capacity_rows=None):
+def batched_kernel(kernel, layout, *, capacity_rows=None, ordering='drained'):
     """Capacity-bounded epochs of the actual serial program (or it unchanged).
 
     Epoch sizes are derived only from the slot bound: the fewest epochs, then
     the smallest (most balanced) batch, so no shape or name enters the rule.
+    ``ordering='tracked'`` ends the last load phase and the readout phase of
+    every epoch with ``ew_tracked`` instead of a drain (see module notes).
     """
+    if ordering not in ORDER_VALUES:
+        raise ElementwiseBatchError('unknown elementwise epoch ordering')
     capacity_rows = isa.ACC_ROWS if capacity_rows is None else capacity_rows
     g, expected = _group_len(layout), _expected(layout)
     store_at = g - 2
@@ -272,7 +325,10 @@ def batched_kernel(kernel, layout, *, capacity_rows=None):
     def epoch(body):
         out = []
         for k in phases:
-            out += [*phase(body, k, Const(0)), _call(DRAIN)]
+            # Only the last load phase (store_at - 2) and the readout phase
+            # may end on a tracked boundary; seed -> accumulate stays drained.
+            tracked = ordering == 'tracked' and k >= store_at - 2
+            out += [*phase(body, k, Const(0)), _call(TRACK if tracked else DRAIN)]
         return out
 
     def rewrite(body):
@@ -319,7 +375,10 @@ def batched_kernel(kernel, layout, *, capacity_rows=None):
             at += 1
         return tuple(result)
 
-    candidate = replace(kernel, body=rewrite(kernel.body), attrs=(('elementwise_schedule', 'batched'),))
+    attrs = (('elementwise_schedule', 'batched'),)
+    if ordering == 'tracked':
+        attrs += (('elementwise_ordering', 'tracked'),)
+    candidate = replace(kernel, body=rewrite(kernel.body), attrs=attrs)
     return candidate if _drains(candidate.body) < _drains(kernel.body) else kernel
 
 
@@ -424,11 +483,24 @@ def check_projection(kernel, layout):
 
 
 def check_batched(kernel, layout):
-    """Prove epoch ownership, then project the epochs onto a serial program."""
+    """Prove epoch ownership, then project the epochs onto a serial program.
+
+    Every phase ends on a boundary call. A drain is always admissible. The
+    tracked boundary ``ew_tracked`` is admitted only when the kernel declares
+    tracked ordering, the selected ordering record grants the accumulator
+    load/readout waits (``tracked_admission``), and it ends the last load
+    phase (before the readout) or the readout phase. A load phase followed by
+    another load phase must end on a drain.
+    """
     import z3
     nphases = len(layout.loads) + 1
     names = list(LOADS[:len(layout.loads)]) + [STORE]
     queries = epochs = max_rows = 0
+    ordering = dict(kernel.attrs).get('elementwise_ordering', 'drained')
+    if ordering not in ORDER_VALUES:
+        raise ElementwiseBatchError('unknown elementwise epoch ordering')
+    tracked_gate = tracked_admission() if ordering == 'tracked' else None
+    terminators = {DRAIN: 0, TRACK: 0}
 
     def prove(bounds, bad):
         nonlocal queries
@@ -441,7 +513,7 @@ def check_batched(kernel, layout):
             raise ElementwiseBatchError('batched accumulator ownership not proved: ' + str(status))
 
     def has_drain(o):
-        return any(has_drain(x) for x in o.body) if isinstance(o, Loop) else o.instr == DRAIN
+        return any(has_drain(x) for x in o.body) if isinstance(o, Loop) else o.instr in BOUNDARIES
 
     def zip_phases(parts, inner, outer, sites):
         if len({len(p) for p in parts}) != 1:
@@ -492,6 +564,13 @@ def check_batched(kernel, layout):
                     stop += 1
                 if stop == at or stop >= len(body) or not isinstance(body[stop], Call):
                     raise ElementwiseBatchError('every batch phase must complete with a full drain')
+                end = body[stop]
+                if end.args:
+                    raise ElementwiseBatchError('unexpected elementwise boundary operands')
+                if end.instr == TRACK and (tracked_gate is None or len(parts) < nphases - 2):
+                    raise ElementwiseBatchError('tracked boundary needs admitted ordering and a load/readout '
+                                                'phase edge; every batch phase must otherwise complete with a full drain')
+                terminators[end.instr] += 1
                 parts.append(body[at:stop])
                 at = stop + 1
             sites = []
@@ -522,15 +601,27 @@ def check_batched(kernel, layout):
         return tuple(result)
     normalized = replace(kernel, body=walk(kernel.body, ()), attrs=())
     proof = check_projection(normalized, layout)
-    return {**proof, 'kernel_sha256': kernel.digest(), 'logical_projection_sha256': normalized.digest(),
-            'schedule': 'batched', 'physical_ownership_solver_queries': queries, 'static_batch_epochs': epochs,
-            'max_simultaneous_accumulator_rows': max_rows, 'selected_accumulator_rows': isa.ACC_ROWS,
-            'dynamic_completion_drains': _drains(kernel.body),
-            'dynamic_batch_epochs': _drains(kernel.body) // nphases,
-            'ownership': ('pairwise disjoint accumulator slots; all seed loads drain; all accumulating '
-                          'loads drain; matched readouts under one store configuration; drain before reuse'),
-            'alias_contract': ('same-base storage shared with an identity operand is exact; '
-                               'shifted partial overlap is unsupported')}
+    receipt = {**proof, 'kernel_sha256': kernel.digest(), 'logical_projection_sha256': normalized.digest(),
+               'schedule': 'batched', 'physical_ownership_solver_queries': queries, 'static_batch_epochs': epochs,
+               'max_simultaneous_accumulator_rows': max_rows, 'selected_accumulator_rows': isa.ACC_ROWS,
+               'dynamic_completion_drains': _drains(kernel.body),
+               'dynamic_batch_epochs': _boundaries(kernel.body) // nphases,
+               'ownership': ('pairwise disjoint accumulator slots; all seed loads drain; all accumulating '
+                             'loads drain; matched readouts under one store configuration; drain before reuse'),
+               'alias_contract': ('same-base storage shared with an identity operand is exact; '
+                                  'shifted partial overlap is unsupported')}
+    if ordering == 'tracked':
+        receipt.update(
+            ordering='tracked', static_tracked_boundaries=terminators[TRACK],
+            static_drain_boundaries=terminators[DRAIN],
+            dynamic_tracked_boundaries=_boundaries(kernel.body) - _drains(kernel.body),
+            tracked_admission=tracked_gate,
+            ownership=('pairwise disjoint accumulator slots inside each epoch; every load phase but the last '
+                       'drains; last load -> readout and readout -> next epoch use the admitted overlap '
+                       'waits; each tile reads out exactly the interval its loads wrote, so a later '
+                       'overlapping load waits on that readout; the caller drain closes the program'),
+            row_packing='descriptor word(row 0) + row; proved 0 <= row and row + rows <= accumulator rows')
+    return receipt
 
 
 # ---------------------------------------------------------------------------
@@ -573,12 +664,53 @@ def admission():
                 accumulator_capacity_rows=isa.ACC_ROWS)
 
 
+TRACKED_LOADS = ('MVIN.spad_addr', 'MVIN2.spad_addr', 'MVIN3.spad_addr')
+TRACKED_STORE = 'MVOUT.acc_addr'
+
+
+def tracked_admission():
+    """Accumulator overlap waits the tracked boundaries rely on, from the pinned record.
+
+    Both directions between every load class and MVOUT must be ``completion``
+    waits on overlap that the dispatch tracks (``tracked``), with derived
+    descriptor extents for all four classes. Nothing here relaxes the
+    same-queue load facts: seed -> accumulate stays a drain.
+    """
+    gate = admission()
+    record = json.loads(Path(__file__).with_name('conv_ordering.json').read_text())
+    ordering = record['ordering']
+    cross = {(r['older'], r['younger'], r['space']): r for r in ordering['cross_queue']}
+    waits = []
+    for load in TRACKED_LOADS:
+        for older, younger in ((load, TRACKED_STORE), (TRACKED_STORE, load)):
+            row = cross.get((older, younger, 'accumulator'), {})
+            if row.get('overlap') != 'completion' or row.get('tracked') is not True:
+                raise ElementwiseBatchError('tracked elementwise ordering lacks the accumulator overlap wait '
+                                            + repr((older, younger)))
+            waits.append(row)
+    extents = ordering['extents']
+    if any(extents.get(name, {}).get('status') != 'derived' or extents[name].get('space') is None
+           for name in TRACKED_LOADS + (TRACKED_STORE,)):
+        raise ElementwiseBatchError('tracked elementwise ordering lacks derived descriptor extents')
+    return dict(ordering_sha256=gate['ordering_sha256'], base_facts_sha256=gate['base_facts_sha256'],
+                accumulator_waits=waits,
+                extents_status={name: extents[name]['status'] for name in TRACKED_LOADS + (TRACKED_STORE,)},
+                seed_accumulate='drain retained (same-queue loads: release ' + gate['load_release']
+                                + ', completion ' + gate['load_completion'] + ')',
+                final_completion='caller drain immediately after the program')
+
+
 @lru_cache(maxsize=128)
-def _plan(layout, shape_key):
+def _plan(layout, shape_key, ordering='drained'):
     kind, extra = shape_key
     serial = flattened_kernel(layout) if kind == 'flat' else column_bias_kernel(layout, *extra)
     check_projection(serial, layout)
-    candidate = batched_kernel(serial, layout)
+    if ordering == 'tracked':
+        try:
+            tracked_admission()
+        except ElementwiseBatchError as error:
+            return None, dict(batch_refusal=str(error))
+    candidate = batched_kernel(serial, layout, ordering=ordering)
     if candidate is serial:
         return None, dict(batch_refusal='batching removes no completion drain')
     try:
@@ -588,9 +720,13 @@ def _plan(layout, shape_key):
     return candidate, proof
 
 
-def plan(layout, kind='flat', extra=()):
+def plan(layout, kind='flat', extra=(), ordering='drained'):
     """``(kernel, proof)`` for an admitted batched schedule, else ``(None, reason)``."""
-    return _plan(layout, (kind, tuple(extra)))
+    if ordering not in ORDER_VALUES:
+        raise ElementwiseBatchError('ELEMENTWISE_ORDERING must be drained or tracked')
+    if ordering == 'drained':
+        return _plan(layout, (kind, tuple(extra)))
+    return _plan(layout, (kind, tuple(extra)), ordering)
 
 
 def emit(ctx, kernel, loads, store, *, full_readout=False):
@@ -598,13 +734,38 @@ def emit(ctx, kernel, loads, store, *, full_readout=False):
     from merlin.compile.scheduling.llvm_program import FnBuilderIndexAdapter, emit_index_program
     fb = ctx.fb
     bridge = FnBuilderIndexAdapter(fb)
+    tracked = dict(kernel.attrs).get('elementwise_ordering') == 'tracked'
 
     def lower(name, args):
         if name == DRAIN:
             ctx.fence()
             return
+        if name == TRACK:
+            if not tracked:
+                raise ElementwiseBatchError('tracked boundary in a drained program')
+            return  # The admitted overlap waits order this boundary; no instruction.
         row = args['row']
         dynamic = not isinstance(row, int)
+        if tracked and dynamic:
+            # check_batched proved 0 <= row and row + rows <= ACC_ROWS < 2**29,
+            # so adding the row to the row-0 word equals the masked packing.
+            rows, cols = args['rows'], args['cols']
+            if type(rows) is not int or type(cols) is not int:
+                raise ElementwiseBatchError('tracked descriptor packing needs static extents')
+            if name in LOADS:
+                phase = LOADS.index(name)
+                tensor, channel = loads[phase]
+                word = isa.pack_matrix(isa.acc_addr(0, accumulate=phase > 0), rows, cols)
+                funct, dram = isa.mvin(ctx.ptr(tensor, args['offset']), 0, channel=channel)[:2]
+            elif name == STORE:
+                word = isa.pack_matrix(isa.acc_addr(0, full=full_readout), rows, cols)
+                funct, dram = isa.mvout(ctx.ptr(store, args['offset']), 0)[:2]
+            else:
+                raise ElementwiseBatchError('unknown checked elementwise operation')
+            if word & ((1 << 29) - 1) or not 0 <= word < 1 << 63:
+                raise ElementwiseBatchError('tracked descriptor packing has no free row field')
+            ctx.emit(funct, dram, fb.add_i(fb.const(word), row))
+            return
         if name in LOADS:
             phase = LOADS.index(name)
             tensor, channel = loads[phase]
@@ -633,7 +794,8 @@ def try_emit(ctx, attributes, layout, loads, store, *, full_readout=False, kind=
         ctx.metadata.setdefault('elementwise_batches', []).append(dict(
             output=store, batch_refusal='broadcast operand shares output storage'))
         return None
-    kernel, proof = plan(layout, kind, extra)
+    ordering = ordering_selection(attributes)
+    kernel, proof = plan(layout, kind, extra, ordering)
     if kernel is None:
         ctx.metadata.setdefault('elementwise_batches', []).append(dict(output=store, **proof))
         return None
@@ -641,5 +803,7 @@ def try_emit(ctx, attributes, layout, loads, store, *, full_readout=False, kind=
     emission = emit(ctx, kernel, loads, store, full_readout=full_readout)
     receipt = dict(output=store, proof=proof, admission=gate, emission=emission,
                    kernel_sha256=kernel.digest(), requested_schedule='on', consumed_schedule='batched')
+    if ordering == 'tracked':
+        receipt.update(requested_ordering='tracked', consumed_ordering='tracked')
     ctx.metadata.setdefault('elementwise_batches', []).append(receipt)
     return receipt

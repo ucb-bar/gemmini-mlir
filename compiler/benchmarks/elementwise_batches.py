@@ -7,7 +7,8 @@ place cases call a small C wrapper that first copies one input into the
 output buffer and then invokes the compiled kernel with that output pointer
 also passed as the aliased input (``Y == B``, ``Y == A`` or ``Y == src``).
 
-Run once per compiler copy, e.g. with ``ELEMENTWISE_BATCHES=off`` and ``on``.
+Run once per compiler copy, e.g. with ``ELEMENTWISE_BATCHES=off`` and ``on``
+(and ``ELEMENTWISE_ORDERING=tracked`` with ``on``).
 Guest cycle counts are functional instruction proxies, never performance.
 """
 
@@ -161,6 +162,7 @@ def main():
         batches = lowering.get('elementwise_batches') or []
         emissions.append(dict(symbol=symbol, object_sha256=hashlib.sha256(obj.read_bytes()).hexdigest(),
             consumed_schedule=[b.get('consumed_schedule', 'baseline') for b in batches] or ['baseline'],
+            consumed_ordering=[b.get('consumed_ordering', 'drained') for b in batches if 'proof' in b],
             batch_epochs=[b['proof']['dynamic_batch_epochs'] for b in batches if 'proof' in b],
             completion_drains=[b['proof']['dynamic_completion_drains'] for b in batches if 'proof' in b]))
         buffers, why = logical_buffers(interface)

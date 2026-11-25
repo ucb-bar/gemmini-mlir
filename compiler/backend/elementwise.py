@@ -4,7 +4,11 @@ No tensor arithmetic is performed on the host: the host loops issue DMA commands
 The numeric admission check enumerates the public i8 domain at compile time.
 ``ELEMENTWISE_BATCHES=on`` replaces the serial per-tile loops below with the
 checked capacity-bounded epochs of ``elementwise_batches.py``; ``off`` (the
-default) emits exactly the serial schedule.
+default) emits exactly the serial schedule. With batches on,
+``ELEMENTWISE_ORDERING=tracked`` (default ``drained``) lets the admitted
+accumulator overlap waits order the last load phase before readout and the
+readout before the next epoch; every route below fences right after the
+batched program, which closes its final epoch.
 """
 from __future__ import annotations
 

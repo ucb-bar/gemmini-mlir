@@ -24,7 +24,9 @@ def fixture():
 @pytest.mark.parametrize('stripes', ['off', 'on'])
 def test_verified_llvm_and_identity_storage(gain, stripes, monkeypatch):
     from merlin.compile import tuning_knobs
-    monkeypatch.setattr(tuning_knobs, 'knob', lambda *args, **kwargs: stripes)
+    # Every on/off knob follows ``stripes``; the non-Boolean epoch ordering keeps its default.
+    monkeypatch.setattr(tuning_knobs, 'knob', lambda name, *args, **kwargs:
+                        kwargs['default'] if name == 'ELEMENTWISE_ORDERING' else stripes)
     ctx, attrs = fixture()
     attrs['acc_scale'] = gain
     original = copy.deepcopy(attrs)
