@@ -37,9 +37,11 @@ class _Prepared:
     zero_seed: bool
     epoch: object
     ordering: dict
+    uniform_columns: object = None
 
 
-def _prepare(ctx, ifm, rhs, dst, attributes, physical_views=None, *, allow_wide=False):
+def _prepare(ctx, ifm, rhs, dst, attributes, physical_views=None, *, allow_wide=False,
+             uniform_columns=None):
     """Read-only admission: every refusal precedes any target/context mutation."""
     try:
         if type(allow_wide)is not bool:return None
@@ -66,7 +68,13 @@ def _prepare(ctx, ifm, rhs, dst, attributes, physical_views=None, *, allow_wide=
         if attrs.get('accumulator_init') or attrs.get('requant_shift')is not None:return None
         if any(s not in ('bias_add','acc_scale','relu')for s in attrs.get('epilogue',())):return None
         scales=attrs.get('acc_scale_by_column')
-        if scales is not None and(len(scales)!=co or len(set(map(float,scales)))!=1):return None
+        if uniform_columns is not None:
+            from .dense_uniform_columns import DenseUniformColumnPanels
+            if (type(uniform_columns) is not DenseUniformColumnPanels
+                    or c['dtype'] != 'i8' or physical_views is not None):return None
+            uniform_columns.validate_source(co, attrs)
+        if scales is not None and(len(scales)!=co or
+                (len(set(map(float,scales)))!=1 and uniform_columns is None)):return None
         scale=float(scales[0]if scales is not None else attrs.get('acc_scale',1.0))
         relu=bool(attrs.get('relu')or'relu'in attrs.get('epilogue',()))
         if not isfinite(scale)or scale<0:return None
@@ -118,13 +126,16 @@ def _prepare(ctx, ifm, rhs, dst, attributes, physical_views=None, *, allow_wide=
         # each original ACC reduction. Issued work is bounded independently of
         # the finite pending queue capacity (ready/valid backpressure).
         epoch.require(max(2,panel.reduction_tiles*panel.column_blocks))
-        return _Prepared(source,gather,group,attrs,rhs_pitch,output_pitch,zero_seed,epoch,ordering)
+        return _Prepared(source,gather,group,attrs,rhs_pitch,output_pitch,zero_seed,epoch,ordering,
+                         uniform_columns)
     except(KeyError,TypeError,ValueError,OverflowError):
         return None
 
 
-def can_lower(ctx, ifm, rhs, dst, attributes, *, physical_views=None, allow_wide=False):
-    return _prepare(ctx,ifm,rhs,dst,attributes,physical_views,allow_wide=allow_wide)is not None
+def can_lower(ctx, ifm, rhs, dst, attributes, *, physical_views=None, allow_wide=False,
+              uniform_columns=None):
+    return _prepare(ctx,ifm,rhs,dst,attributes,physical_views,allow_wide=allow_wide,
+                    uniform_columns=uniform_columns)is not None
 
 
 def _predicate_and(builder, lhs, rhs):
@@ -338,13 +349,15 @@ def _emit(prepared,builder,lower,complete,rhs_transfers=None,input_transfers=Non
         physical_mapping_verified=False,target_execution=False,timing=None)
 
 
-def lower(ctx, ifm, rhs, dst, attributes, *, physical_views=None, allow_wide=False):
+def lower(ctx, ifm, rhs, dst, attributes, *, physical_views=None, allow_wide=False,
+          uniform_columns=None):
     """Emit the optional route, or return False before mutation when refused.
 
     ``allow_wide`` admits every positive output width through the same bounded
     shared gather/panel/epoch consumer; the default retains narrow admission.
     """
-    prepared=_prepare(ctx,ifm,rhs,dst,attributes,physical_views,allow_wide=allow_wide)
+    prepared=_prepare(ctx,ifm,rhs,dst,attributes,physical_views,allow_wide=allow_wide,
+                      uniform_columns=uniform_columns)
     if prepared is None:return False
     p=prepared.source.plan;attrs=prepared.attributes;fb=ctx.fb;builder=FnBuilderControlAdapter(fb)
     from pathlib import Path
@@ -418,7 +431,8 @@ def lower(ctx, ifm, rhs, dst, attributes, *, physical_views=None, allow_wide=Fal
             else:builder.branch(f['first_reduction'],lambda:product(False),lambda:product(True))
         elif kind=='store':
             store_tile(ctx,dst,f['accumulator_row'],f['rows'],f['columns'],prepared.output_pitch,
-                f['output_row'],f['output_column'],attrs)
+                f['output_row'],f['output_column'],attrs,
+                uniform_columns=prepared.uniform_columns)
         else:raise ValueError('unknown spatial convolution effect '+kind)
     receipt=_emit(prepared,builder,emit,lambda kind,fields:ctx.fence(),transfer_plans,input_plan,source_coordinates,
         None if uniform_stores is None else lambda outputs:uniform_stores.emit(ctx,dst,outputs))
@@ -444,6 +458,15 @@ def lower(ctx, ifm, rhs, dst, attributes, *, physical_views=None, allow_wide=Fal
         input_block_transfers=input_plan.realization if input_plan is not None else None,
         rhs_transfer_selection=transfer_choice,
         rhs_block_transfers=[v.realization for v in transfer_plans.values()if v is not None])
+    if prepared.uniform_columns is not None:
+        prepared.uniform_columns.validate_source(p.output_channels, attrs)
+        receipt['column_readout'] = dict(
+            route='resident_uniform_panels',
+            source_identity=prepared.uniform_columns.identity,
+            original_n_tiles=len(prepared.uniform_columns.tiles),
+            raw_storage_bytes=0, raw_reload_bytes=0,
+            output_bytes=p.window.input_shape[0]*p.window.output_spatial[0]*p.window.output_spatial[1]*p.output_channels,
+            completion='original complete-reduction and real per-store configuration drains retained')
     ctx.metadata.setdefault('convolution_spatial_panels',[]).append(receipt)
     return receipt
 

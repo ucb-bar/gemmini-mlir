@@ -176,8 +176,8 @@ def compile_buffer(buffer, *, symbol="kernel_entry"):
             from .elementwise import lower_residual
             lower_residual(ctx, a, attrs)
         elif op == "MAXPOOL2D":
-            from .pooling import lower_pool
-            lower_pool(ctx, a["src"], a["dst"], attrs)
+            from .pooling import lower_standalone_pool
+            lower_standalone_pool(ctx, a["src"], a["dst"], attrs)
         elif op == "BIAS_ADD":
             from .elementwise import lower_bias
             lower_bias(ctx, a, attrs)

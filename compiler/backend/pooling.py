@@ -24,6 +24,61 @@ from merlin.compile.scheduling.llvm_program import FnBuilderControlAdapter
 from . import isa
 
 
+def lower_standalone_pool(ctx, src, dst, attributes):
+    """Apply the standalone input-to-output grid conversion before pooling.
+
+    Convolution callers already requantize their intermediate. A standalone
+    MAXPOOL2D instead owns its declared scale. Keep its padding in the output
+    grid, including windows containing only padding.
+    """
+    from .elementwise import lower_movement
+
+    attrs = dict(attributes or {})
+    stages = attrs.get('epilogue', [])
+    if (stages != ['acc_scale', 'maxpool'] or 'acc_scale' not in attrs
+            or attrs.get('output_dtype') != 'i8'):
+        raise ValueError('standalone pool requires scale followed by maxpool')
+    scale = attrs.get('acc_scale', 1.0)
+    if (not isinstance(scale, (int, float)) or not isfinite(scale) or scale < 0
+            or (scale != 1 and 'acc_scale' not in stages)):
+        raise ValueError('standalone pool needs an explicit finite nonnegative scale')
+    if 'acc_scale_by_column' in attrs:
+        raise ValueError('standalone pool requires one common input-grid scale')
+    if (attrs.get('bias') or attrs.get('relu') or attrs.get('accumulator_init')
+            or attrs.get('requant_shift') is not None):
+        raise ValueError('standalone pool has unsupported numerical stages')
+    if src == dst or (src in ctx.buffers and dst in ctx.buffers
+                      and ctx.buffers[src] is ctx.buffers[dst]):
+        raise ValueError('standalone pool requires distinct input and output storage')
+    if any(ctx.spec(name)['dtype'] != 'i8' for name in (src, dst)):
+        raise ValueError('standalone pool requires i8 input and output')
+    if str(attrs.get('layout', 'nhwc')).lower() != 'nhwc':
+        raise ValueError('standalone pool requires contiguous NHWC storage')
+    for name in (src, dst):
+        spec = ctx.spec(name)
+        if (str(spec.get('layout', 'nhwc')).lower() != 'nhwc'
+                or any(key in spec for key in ('strides', 'offset', 'byte_strides', 'physical_view'))):
+            raise ValueError('standalone pool requires contiguous NHWC storage')
+    source = src
+    if scale != 1:
+        source = '_pool_grid_' + str(len(ctx.tensors))
+        while source in ctx.tensors:
+            source += '_'
+        ctx.alloc(source, ctx.spec(src)['shape'], 'i8')
+        lower_movement(ctx, {'src': src, 'dst': source},
+                       {'epilogue': ['acc_scale'], 'acc_scale': scale,
+                        'output_dtype': 'i8'})
+    attrs['acc_scale'] = 1.0
+    attrs.pop('acc_scale_by_column', None)
+    attrs['epilogue'] = ['maxpool']
+    lower_pool(ctx, source, dst, attrs)
+    ctx.metadata.setdefault('standalone_pool_grid', []).append({
+        'input': src, 'output': dst, 'scale': float(scale),
+        'converted_input': source, 'padding_grid': 'output_i8',
+        'payload_arithmetic': 'accelerator_readout_then_store_maxpool',
+    })
+
+
 def lower_pool(ctx, src, dst, attributes):
     """Emit accelerator maxpool from ``src[batch*h*w,n]`` to ``dst``.
 

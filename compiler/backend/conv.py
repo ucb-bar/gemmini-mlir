@@ -63,6 +63,23 @@ def lower_conv(ctx, ifm: str, rhs: str, dst: str, attributes: dict, *, physical_
     # Mixed scale columns each own lane zero, since the readout address has no
     # arbitrary column origin. Uniform columns retain the whole primitive tile.
     mixed_scales = scales is not None and len(set(map(float, scales))) > 1
+    uniform_selection = attrs.get('conv_uniform_column_panels', knob(
+        'CONV_UNIFORM_COLUMN_PANELS', default='off', values=('off', 'direct'),
+        root=Path(__file__).resolve().parents[1]))
+    if uniform_selection not in ('off', 'direct'):
+        raise ValueError('CONV_UNIFORM_COLUMN_PANELS must be off or direct')
+    if mixed_scales and uniform_selection == 'direct' and physical_views is None:
+        from .dense_uniform_columns import prove_uniform_column_panels
+        from .conv_spatial_panels import lower as lower_spatial
+        uniform_columns = prove_uniform_column_panels(co, attrs)
+        if uniform_columns is not None:
+            # The full-width producer still owns bias, complete reductions,
+            # tile placement and completion. Only its terminal readout uses
+            # the exact source configuration proved uniform inside each tile.
+            receipt = lower_spatial(ctx, ifm, rhs, dst, attrs, allow_wide=True,
+                                    uniform_columns=uniform_columns)
+            if receipt:
+                return receipt
     configured = knob('CONV_COLUMN_READOUT', default='recompute',
         values=('recompute', 'raw_reload'), root=Path(__file__).resolve().parents[1])
     column_route = attrs.get('conv_column_readout', configured)
