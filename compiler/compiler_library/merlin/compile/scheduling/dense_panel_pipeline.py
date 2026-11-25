@@ -932,6 +932,14 @@ def _verify_dense_epochs(
         if solver.check() != z3.unsat:
             raise ValueError("actual panel access escapes its original assigned private view")
 
+    # Only the retained law's explicit ordered load-state snapshot with disjoint
+    # ACC issue admits more than one initializer per pure initializer epoch.
+    initializer_budget = (
+        admission.max_issued_initializations
+        if type(admission) is DenseRetainedReductionAdmission
+        and admission.initialization_configuration == "ordered_snapshot_before_disjoint_accumulator_issue"
+        else 1
+    )
     summaries = []
     for outer in epochs:
         marker = outer[-1][0]
@@ -942,6 +950,7 @@ def _verify_dense_epochs(
         stores = 0
         store_reads = []
         initializations = 0
+        initialization_writes = []
         pairs = 0
         load_count = 0
         pending = None
@@ -972,6 +981,7 @@ def _verify_dense_epochs(
                 store_reads.append((site, storage.accumulator, op.accumulator_row, op.rows))
             elif type(op) is InitializeAccumulator:
                 initializations += local
+                initialization_writes.append((site, storage.accumulator, op.row, op.rows))
             else:
                 raise ValueError("unknown panel effect")
         if (
@@ -982,9 +992,17 @@ def _verify_dense_epochs(
             or stores > admission.max_issued_readouts
             or initializations
             and (loads or writes or stores)
-            or initializations > 1
+            or initializations > initializer_budget
         ):
             raise ValueError("initialization or readout exceeds the selected separate completion epoch")
+        if initializations > 1:
+            # Simultaneously issued initializers: every dynamic ACC destination
+            # pair must be disjoint and inside the assigned accumulator view.
+            for access in initialization_writes:
+                prove_assigned(access)
+            for i, a in enumerate(initialization_writes):
+                for b in initialization_writes[i:]:
+                    prove_disjoint(a, b, outer, exclude_same=True)
         if stores and (loads or writes):
             if not writes or initializations or stores > readout_compute_admission.max_issued_readouts:
                 raise ValueError("mixed readout epoch needs disjoint compute and its explicit issued store bound")
@@ -1246,7 +1264,7 @@ def schedule_dense_panel_pipeline(
     )
     if decision.pipeline_prefetch is None:
         raise ValueError("panel pipeline service requires an explicit schedule.panel_pipeline decision")
-    if decision.pipeline_kind == "retained_lhs_segmented_k":
+    if decision.pipeline_kind in ("retained_lhs_segmented_k", "streamed_segmented_k"):
         raise ValueError("segmented decisions require the separate combined-capability scheduling service")
     sources = tuple(sorted(shared_library_sources(version=14).items()))
     retained = decision.pipeline_kind == "retained_full_k"

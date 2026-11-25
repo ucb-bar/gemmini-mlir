@@ -22,6 +22,10 @@ OUTPUT = 'checked_dense_pipeline_schedule'
 RESOURCE_NAMES = frozenset({'m_tiles', 'k_tiles', 'n_tiles', 'retained_legal',
     'segmented_legal', 'retained_n_blocks', 'segmented_n_blocks',
     'rhs_capacity_starved', 'dim', 'spad_rows', 'acc_rows'})
+# Facts present only when the opt-in K-streamed candidate was considered.
+STREAMING_RESOURCE_NAMES = frozenset({'streaming_legal', 'streaming_m_blocks',
+    'streaming_k_blocks', 'streaming_n_blocks'})
+STREAMING_UNCONSIDERED = 'K-streamed family not requested'
 
 
 @dataclass(frozen=True)
@@ -64,11 +68,14 @@ class DensePipelineCandidates:
     segmented: object
     segmented_refusal: str | None
     kernel_identities: tuple[tuple[str, str | None], ...]
+    # Optional third candidate (DENSE_TRAFFIC_FAMILY); absent unless requested.
+    streaming: object = None
+    streaming_refusal: str | None = STREAMING_UNCONSIDERED
 
     def revalidate(self):
         self.source.__post_init__()
         identities = dict(self.kernel_identities)
-        for name in ('retained', 'segmented'):
+        for name in ('retained', 'segmented', 'streaming'):
             result, refusal = getattr(self, name), getattr(self, name+'_refusal')
             if result is None:
                 if not refusal or identities.get(name) is not None:
@@ -87,6 +94,9 @@ class DensePipelineCandidates:
                 raise ValueError('dense pipeline artifact does not implement this original source ABI')
             if result.realization['panel_geometry']['selection'] != self.source.geometry:
                 raise ValueError('dense pipeline candidate changed the selected panel resource bounds')
+            if name == 'streaming':
+                from .dense_traffic_family import check_streamed_candidate
+                check_streamed_candidate(result, self.source)
 
 
 def pipeline_policy_candidates(source, *, retained_planner=None):
@@ -143,6 +153,15 @@ def pipeline_policy_facts(session, candidates):
         'segmented_n_blocks': 0 if sb is None else sb[2],
         'rhs_capacity_starved': int(starved), 'dim': isa.DIM,
         'spad_rows': isa.SPAD_ROWS, 'acc_rows': isa.ACC_ROWS}
+    if candidates.streaming is not None or candidates.streaming_refusal != STREAMING_UNCONSIDERED:
+        # The K-streamed candidate never satisfies the retained-LHS invariant
+        # above; its own two-slot realization is checked by revalidate().
+        tb = (None if candidates.streaming is None
+              else candidates.streaming.realization['panel_geometry']['selected_block_tiles'])
+        resources.update(streaming_legal=int(tb is not None),
+            streaming_m_blocks=0 if tb is None else tb[0],
+            streaming_k_blocks=0 if tb is None else tb[1],
+            streaming_n_blocks=0 if tb is None else tb[2])
     return PolicyFacts(session.stamp(), shapes=((s.m, s.k), (s.k, s.n)),
         element_types=('i8', 'i8'), layouts=('row_major', 'row_major'),
         operations=frozenset({'dense'}), resources=tuple(sorted(resources.items())))
@@ -182,7 +201,10 @@ def pipeline_policy_registry(candidates):
         key = 'dense_pipeline_'+name
         return key, RegisteredPass(PassSpec(key, 0, produces=(OUTPUT,),
             mutates_ir=False, ir_level=LEVEL), action)
-    return dict(entry(name) for name in ('retained', 'segmented'))
+    names = ('retained', 'segmented')
+    if candidates.streaming is not None or candidates.streaming_refusal != STREAMING_UNCONSIDERED:
+        names += ('streaming',)
+    return dict(entry(name) for name in names)
 
 
 def execute_dense_pipeline_policy(m, k, n, bias=False, column_scales=False, *,

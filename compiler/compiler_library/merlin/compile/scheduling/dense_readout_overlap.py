@@ -378,6 +378,8 @@ def schedule_dense_readout_overlap(
     if type(result) is not DenseSegmentedPipelineResult or type(admission) is not DenseReadoutComputeAdmission:
         raise ValueError("readout overlap requires the exact original segmented owner and separate selected law")
     result.revalidate()
+    if result.streamed:
+        raise ValueError("readout overlap is defined only for the retained-LHS segmented geometry")
     if result.bias_source is not None:
         raise ValueError("mixed initialization/readout needs an additional explicit ownership law")
     _assignment(problem, block, resources, storage)

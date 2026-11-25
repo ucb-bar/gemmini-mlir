@@ -122,7 +122,8 @@ def group_future_frontier(original,problem,block,resources,storage,adapter,*,gro
     if check_structure(kernel):raise ValueError('grouped frontier changed lexical completion ownership')
     proof=verify_dense_segmented_pipeline(kernel,problem,block,resources,storage,adapter,
         original.admission,static_budget=128,timeout_ms=30000,
-        output_readout=original.output_readout,bias_source=original.bias_source)
+        output_readout=original.output_readout,bias_source=original.bias_source,
+        streamed=original.streamed)
     receipt=dict(applied=True,source_sha256=original.kernel.digest(),kernel_sha256=kernel.digest(),
         group_extent=group_extent,regions=changes,
         completion='original explicit full drains and conservative issued-band bounds retained')

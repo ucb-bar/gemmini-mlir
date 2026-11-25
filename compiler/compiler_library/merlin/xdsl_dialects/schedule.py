@@ -186,7 +186,7 @@ if HAS_XDSL:
 
         def verify_(self) -> None:
             if self.kind is not None and self.kind.data not in (
-                "two_window", "retained_full_k", "retained_lhs_segmented_k"
+                "two_window", "retained_full_k", "retained_lhs_segmented_k", "streamed_segmented_k"
             ):
                 raise VerifyException("unsupported executable panel pipeline kind")
             if (

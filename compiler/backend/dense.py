@@ -64,6 +64,39 @@ def _schedule(m,k,n,bias,column_scales=False):
     return schedule_compact_dense(p,r,s,_adapter(),name='dense',dtypes=('i8','i8','i32'),static_budget=128,external_buffers_disjoint=True,verification_timeout_ms=2000,bias_source=DenseBiasSource(n,'i32') if bias else None)
 
 
+def _initializers_drained(kernel):
+    """Every bias initializer lies in a drained epoch holding only initializers.
+
+    Walks the exact emitted counted program. The epoch's final full drain then
+    completes each move-in before any staging, compute or readout command.
+    """
+    from merlin.sched.ir import Loop
+    drain='merlin_dense_panel_drain'
+    found=[]
+    def calls(body):
+        for s in body:
+            if type(s) is Loop:
+                yield from calls(s.body)
+            else:
+                yield s
+    def walk(body,pure):
+        for s in body:
+            if type(s) is Loop:
+                tail=s.body[-1] if s.body else None
+                if type(tail) is Call and tail.instr==drain:
+                    content=[c.instr for c in calls(s.body[:-1])]
+                    if not walk(s.body[:-1],bool(content) and all(i=='gemmini_bias_mvin' for i in content)):
+                        return False
+                elif not walk(s.body,pure):
+                    return False
+            elif s.instr=='gemmini_bias_mvin':
+                found.append(s)
+                if not pure:
+                    return False
+        return True
+    return walk(kernel.body,False) and bool(found)
+
+
 def lower_dense(ctx,lhs,rhs,dst,*,m,k,n,attributes=None):
     attrs=dict(attributes or {})
     fb=ctx.fb
@@ -162,6 +195,13 @@ def lower_dense(ctx,lhs,rhs,dst,*,m,k,n,attributes=None):
     if uniform_columns is not None:
         from .dense_uniform_columns import verify_uniform_column_schedule
         uniform_report=verify_uniform_column_schedule(schedule,uniform_columns,m,n,attrs)
+    # Opt-in: a bias move-in whose checked epoch is a pure initializer epoch
+    # already ends in a real full drain before any consumer; skip its own fence.
+    initializer_drained=False
+    if bias and not accumulator_init and advanced:
+        from .dense_pipeline import _initializer_batch_selection
+        if _initializer_batch_selection()=='on':
+            initializer_drained=_initializers_drained(schedule.kernel)
     ctx.fence()
     ctx.emit(*isa.config_ex(dataflow=1))
     ctx.emit(*isa.config_ld(k,channel=0))
@@ -203,7 +243,8 @@ def lower_dense(ctx,lhs,rhs,dst,*,m,k,n,attributes=None):
                 if accumulator_init:
                     ctx.emit(*isa.config_ld(0,channel=2,shrink=False))
                 ctx.emit(*isa.mvin(ctx.ptr(bias,a['dram_col']),isa.acc_addr(a['addr'],accumulate=bool(accumulator_init),fb=fb),a['rows'],a['cols'],channel=2,fb=fb))
-                ctx.fence()
+                if not initializer_drained:
+                    ctx.fence()
         elif instruction=='gemmini_preload':
             descriptor_columns[0]=a['cols']
             caddr=fb.or_i(fb.or_i(a['acc'],fb.const(1<<31)),fb.shl_i(a['accumulate'],30))
@@ -225,6 +266,8 @@ def lower_dense(ctx,lhs,rhs,dst,*,m,k,n,attributes=None):
             raise ValueError('unknown terminal dense instruction '+instruction)
     schedule.emit_llvm(fb,emit)
     receipt=dict(schedule.realization)
+    if initializer_drained:
+        receipt['initializer_fence']='omitted: every bias move-in is inside a pure initializer epoch closed by a full drain'
     if capacity_receipt is not None:
         receipt['pre_geometry_capacity_selection']=capacity_receipt
     if geometry_receipt is not None:

@@ -3,7 +3,10 @@
   "settings_file": "tuning.json",
   "knobs": {
     "CONV_UNIFORM_COLUMN_PANELS": {
-      "values": ["off", "direct"],
+      "values": [
+        "off",
+        "direct"
+      ],
       "mechanism": "source_proved_uniform_convolution_readout",
       "note": "Apply exact per-tile scales directly from resident accumulators when every original aligned column tile has one CONFIG_ST word."
     },
@@ -428,6 +431,24 @@
       ],
       "mechanism": "checked_disjoint_accumulator_elementwise_epochs",
       "note": "Batch standalone movement/residual/bias DMA tiles into capacity-bounded epochs of disjoint accumulator slots with one drain per load/store phase."
+    },
+    "DENSE_TRAFFIC_FAMILY": {
+      "values": [
+        "off",
+        "on",
+        "on_all_families",
+        "on_readout_headroom"
+      ],
+      "mechanism": "checked_k_streamed_dense_family_selected_by_requested_traffic",
+      "note": "Checked two-slot LHS/RHS K-streamed candidate replaces the capacity-stage family on fewer measured requested load bytes; all_families also re-ranks retained/segmented; headroom halves ACC."
+    },
+    "DENSE_INITIALIZER_BATCH": {
+      "values": [
+        "off",
+        "on"
+      ],
+      "mechanism": "checked_disjoint_accumulator_initializer_epochs",
+      "note": "Batch retained dense bias initializers into one drained epoch over the block's disjoint ACC tiles; the drain replaces the per-initializer fence."
     }
   }
 }

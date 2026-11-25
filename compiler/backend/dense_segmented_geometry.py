@@ -106,6 +106,8 @@ def execute_segmented_geometry(m, k, n, bias, column_scales, incumbent, refusal,
     incumbent.revalidate()
     if column_scales or _segmented_owner(incumbent) is None:
         return decline('source is not a uniform-column segmented schedule')
+    if _segmented_owner(incumbent).streamed:
+        return decline('K-streamed schedule is outside the retained-LHS geometry stage')
     if incumbent.realization['panel_geometry']['selection'] != 'wide':
         return decline('original geometry is not wide')
     split = knob('DENSE_STORAGE_SPLIT', default='half', values=('half', 'adaptive'),

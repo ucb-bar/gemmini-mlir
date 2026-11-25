@@ -662,7 +662,7 @@ def _ready_execution_bound(result, problem, block, resources, storage):
     result.revalidate()
     original = result.admission
     if type(result) is DenseSegmentedPipelineResult:
-        _assignment(problem, block, resources, storage)
+        _assignment(problem, block, resources, storage, streamed=result.streamed)
         return replace(original.overlap,
                         max_issued_compute_pairs=min(original.overlap.max_issued_compute_pairs,
                                                      original.reduction.max_issued_compute_pairs),
@@ -890,7 +890,7 @@ def schedule_dense_pipeline(
     # proof consumes this same checked actual layout, rather than stale bases.
     chosen_storage = decision.storage
     args = (problem, decision.block, resources, chosen_storage, adapter)
-    if decision.pipeline_kind == "retained_lhs_segmented_k":
+    if decision.pipeline_kind in ("retained_lhs_segmented_k", "streamed_segmented_k"):
         from .dense_segmented_pipeline import batch_dense_segmented_readouts, schedule_dense_segmented_pipeline
 
         result = schedule_dense_segmented_pipeline(problem, resources, storage, adapter,

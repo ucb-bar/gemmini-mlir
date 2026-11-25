@@ -137,7 +137,8 @@ def maybe_segmented_ready_readout(original, problem, block, resources, storage,
     # under its SAME original segmented execution/source/slot ownership law.
     before = verify_dense_segmented_pipeline(expanded, problem, block, resources,
         storage, adapter, base.admission, static_budget=128, timeout_ms=30000,
-        output_readout=base.output_readout, bias_source=base.bias_source)
+        output_readout=base.output_readout, bias_source=base.bias_source,
+        streamed=base.streamed)
     proof = _verify_dense_epochs(checked, problem, resources, storage, adapter, bound,
         static_budget=128, timeout_ms=30000, output_readout=base.output_readout,
         bias_source=base.bias_source, ordered_accumulator_commits=True,

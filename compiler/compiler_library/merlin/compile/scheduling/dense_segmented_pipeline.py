@@ -4,6 +4,13 @@ This is a counted command transformation, not an implicit hardware permission.
 The selected owner must independently admit ordered accumulator commits WHILE
 other engines write disjoint future operand windows. The old disjoint-output
 and pure-reduction capabilities alone do not supply that conjunction.
+
+The separate ``streamed_segmented_k`` kind double-buffers BOTH operands: each
+K segment stages its LHS (block M x segment K) and RHS (segment K x block N)
+tiles into one of two disjoint slot pairs while the other pair is consumed.
+It is the same combined law (ordered accumulator commits with disjoint future
+loads and a full drain per epoch); only the owned windows differ. It never
+claims or relaxes the retained-LHS geometry of the original kind.
 """
 
 from __future__ import annotations
@@ -30,6 +37,9 @@ from merlin.transforms.dense_planning import dense_blocks
 
 OUTPUT_GROUP_PREFETCH = "prefetch_rhs_between_output_groups"
 SEGMENTED_ISSUE_ORDERS = (*ISSUE_ORDERS, "prefetch_rhs_between_k_tiles", OUTPUT_GROUP_PREFETCH)
+RETAINED_LHS_KIND = "retained_lhs_segmented_k"
+STREAMED_KIND = "streamed_segmented_k"
+SEGMENTED_KINDS = (RETAINED_LHS_KIND, STREAMED_KIND)
 
 @dataclass(frozen=True)
 class DenseSegmentedAdmission:
@@ -60,13 +70,17 @@ class DenseSegmentedAdmission:
                 raise ValueError("segmented component laws disagree on selected execution or numerical state")
 
 
-def _assignment(problem, block, resources, storage, window_offsets=None):
+def _assignment(problem, block, resources, storage, window_offsets=None, *, streamed=False):
     """Exact original geometry and private byte ownership, without a new grant."""
+    if type(streamed) is not bool:
+        raise ValueError("segmented assignment needs an explicit retained/streamed operand geometry")
     if storage.accumulator is None or block.k > resources.max_k_blocks:
         raise ValueError("segmented reduction requires original private accumulators and declared K domain")
     candidates = dense_blocks(problem, replace(resources, max_k_blocks=block.k))
     if block not in candidates or not storage.admits(problem, block, resources):
         raise ValueError("segmented block differs from original geometry, domain or resource derivation")
+    if streamed:
+        return _streamed_assignment(problem, block, resources, storage, window_offsets)
     kt = problem.tiles[1]
     counts = (block.m * kt * problem.tile_m, block.k * block.n * problem.tile_k)
     if window_offsets is None:
@@ -94,6 +108,70 @@ def _assignment(problem, block, resources, storage, window_offsets=None):
             or block.m * block.n * problem.tile_m * storage.accumulator.unit_bytes > resources.accumulator_bytes):
         raise ValueError("retained LHS plus two RHS segments exceed original byte capacity")
     return lhs, rhs
+
+
+def _streamed_assignment(problem, block, resources, storage, window_offsets=None):
+    """Two disjoint (LHS segment, RHS segment) slot pairs inside the original views."""
+    counts = (block.m * block.k * problem.tile_m, block.k * block.n * problem.tile_k)
+    if window_offsets is None:
+        window_offsets = ((0, 0), counts)
+    if (type(window_offsets) is not tuple or len(window_offsets) != 2
+            or any(type(slot) is not tuple or len(slot) != 2 for slot in window_offsets)
+            or any(type(x) is not int or x < 0 for slot in window_offsets for x in slot)):
+        raise ValueError("streamed segments require two explicit LHS/RHS nonnegative row-offset pairs")
+    lhs = tuple(replace(storage.lhs, base=storage.lhs.base + offset[0], capacity=counts[0])
+                for offset in window_offsets)
+    rhs = tuple(replace(storage.rhs, base=storage.rhs.base + offset[1], capacity=counts[1])
+                for offset in window_offsets)
+    for view, parent in (*((v, storage.lhs) for v in lhs), *((v, storage.rhs) for v in rhs)):
+        if (view.base < parent.base or view.base + view.capacity > parent.base + parent.capacity
+                or view.base % parent.alignment):
+            raise ValueError("streamed live window escapes or misaligns its original assigned view")
+    views = (*lhs, *rhs, storage.accumulator)
+    for i, left in enumerate(views):
+        for right in views[i + 1:]:
+            if (left.backing == right.backing
+                    and left.base * left.unit_bytes < (right.base + right.capacity) * right.unit_bytes
+                    and right.base * right.unit_bytes < (left.base + left.capacity) * left.unit_bytes):
+                raise ValueError("streamed simultaneously live windows alias")
+    if (sum(v.capacity * v.unit_bytes for v in (*lhs, *rhs)) > resources.operand_bytes
+            or block.m * block.n * problem.tile_m * storage.accumulator.unit_bytes > resources.accumulator_bytes):
+        raise ValueError("two streamed LHS and RHS segments exceed original byte capacity")
+    return lhs, rhs
+
+
+def dense_streamed_blocks(problem, resources, storage):
+    """Bound K by two disjoint LHS/RHS segment slot pairs before choosing blocks.
+
+    Like ``dense_segmented_blocks`` this supplies only a physical ``k_limit``:
+    one largest fitting K segment per bounded M/N, with default contiguous slot
+    placement whose second slot starts on each original view's alignment. No
+    complete LHS panel is retained, so M is bounded by the caller's resources
+    and the accumulator rather than by K. Capacity is legality, not timing.
+    """
+    from math import lcm
+
+    if storage.accumulator is None:
+        return ()
+
+    def limit(m, n):
+        lhs_rows, rhs_rows = m * problem.tile_m, n * problem.tile_k
+        bound = min(storage.lhs.capacity // (2 * lhs_rows), storage.rhs.capacity // (2 * rhs_rows),
+                    resources.operand_bytes
+                    // (2 * (lhs_rows * storage.lhs.unit_bytes + rhs_rows * storage.rhs.unit_bytes)))
+        quantum = lcm(storage.lhs.alignment // gcd(storage.lhs.alignment, lhs_rows),
+                      storage.rhs.alignment // gcd(storage.rhs.alignment, rhs_rows))
+        bound = min(bound, problem.tiles[1], resources.max_k_blocks)
+        return max(0, bound - bound % quantum)
+
+    choices = []
+    for block in dense_blocks(problem, resources, k_limit=limit):
+        try:
+            _assignment(problem, block, resources, storage, streamed=True)
+        except ValueError:
+            continue
+        choices.append(block)
+    return tuple(choices)
 
 
 def dense_segmented_blocks(problem, resources, storage):
@@ -137,7 +215,7 @@ def dense_segmented_blocks(problem, resources, storage):
 def build_dense_segmented_pipeline(
     problem, block, resources, storage, adapter, *, name, dtypes,
     prefetch=True, outer_order=("m", "n"), window_offsets=None, issue_order="compute_then_prefetch",
-    output_readout=None, bias_source=None,
+    output_readout=None, bias_source=None, streamed=False,
 ):
     """Emit real initial/frontier loads, ordered sums, stores and full drains.
 
@@ -151,9 +229,13 @@ def build_dense_segmented_pipeline(
     The constructor retains separate current-compute and future-load nests;
     interleave_dense_segmented_frontier can weave their paired K bands before
     the ordinary source, range and epoch checks qualify the emitted program.
+    Explicit ``streamed`` stages each LHS K segment with its RHS segment into
+    the same alternating slot pair instead of retaining a full-K LHS panel.
     """
     if type(issue_order) is not str or issue_order not in SEGMENTED_ISSUE_ORDERS:
         raise ValueError("unsupported explicit segmented issue order")
+    if type(streamed) is not bool or streamed and issue_order != "compute_then_prefetch":
+        raise ValueError("streamed segments support only the explicit compute-then-prefetch issue order")
     if issue_order != "compute_then_prefetch" and not prefetch:
         raise ValueError("frontier interleaving requires an explicit prefetched epoch")
     if type(prefetch) is not bool or outer_order != ("m", "n"):
@@ -172,7 +254,7 @@ def build_dense_segmented_pipeline(
             != (problem.lhs_bytes, problem.rhs_bytes, problem.accumulator_bytes)
             or not adapter.synchronous_completion or not adapter.exact_accumulator_continuation):
         raise ValueError("segmented source needs exact original integer widths and serial continuation semantics")
-    lhs, rhs = _assignment(problem, block, resources, storage, window_offsets)
+    lhs, rhs = _assignment(problem, block, resources, storage, window_offsets, streamed=streamed)
     kt = problem.tiles[1]
     output_lookahead = issue_order == OUTPUT_GROUP_PREFETCH
     if output_lookahead and (block.k != kt or problem.tiles[2] <= block.n):
@@ -222,7 +304,13 @@ def build_dense_segmented_pipeline(
                                   (group.base + n) * problem.tile_n, depth(k, count, final),
                                   columns(group, n),
                                   rhs[slot].base + (k * block.n + n) * problem.tile_k, 1)),)
-            return nest((count, group.blocks), load)
+            weights = nest((count, group.blocks), load)
+            if not streamed:
+                return weights
+            # The same M/K segment layout as compact panels: (m*block.k+k) rows.
+            inputs = _emit_lhs_panel(problem, block, replace(storage, lhs=lhs[slot]), call, nest, mg,
+                                     _Group(None, 1, base, count, final))
+            return (*inputs, *weights)
 
         def computes(slot, base, count, first=False, final=False):
             def compute(k, m, n):
@@ -231,7 +319,8 @@ def build_dense_segmented_pipeline(
                 acc = storage.accumulator.base + (m * block.n + n) * problem.tile_m
                 return (call(Preload(rhs[slot].base + (k * block.n + n) * problem.tile_k,
                                      (base + k, ng.base + n), acc, continuation, rows, cols, depth(k, count, final))),
-                        call(Compute(lhs.base + (m * kt + base + k) * problem.tile_m,
+                        call(Compute((lhs[slot].base + (m * block.k + k) * problem.tile_m) if streamed
+                                     else lhs.base + (m * kt + base + k) * problem.tile_m,
                                      (mg.base + m, base + k), rows, depth(k, count, final), True)))
             return nest((count, mg.blocks, ng.blocks), compute)
 
@@ -325,9 +414,12 @@ def build_dense_segmented_pipeline(
     body = []
     full = replace(block, k=kt)
     for mg in _groups(problem.tiles[0], block.m, "outer_m"):
-        retained = _emit_lhs_panel(problem, full, replace(storage, lhs=lhs), call, nest, mg,
-                                   _Group(None, 1, Const(0), kt, True))
-        row = [epoch(retained)]
+        if streamed:
+            row = []
+        else:
+            retained = _emit_lhs_panel(problem, full, replace(storage, lhs=lhs), call, nest, mg,
+                                       _Group(None, 1, Const(0), kt, True))
+            row = [epoch(retained)]
         if output_lookahead:
             row.extend(output_groups(mg))
         else:
@@ -478,16 +570,20 @@ def interleave_dense_segmented_frontier(kernel, adapter, *, issue_order="prefetc
 
 def verify_dense_segmented_pipeline(
     kernel, problem, block, resources, storage, adapter, admission, *, static_budget,
-    timeout_ms=5000, output_readout=None, bias_source=None,
+    timeout_ms=5000, output_readout=None, bias_source=None, streamed=False,
 ):
-    """Check actual complete source, epochs and addresses under the NEW law."""
+    """Check actual complete source, epochs and addresses under the NEW law.
+
+    ``streamed`` selects the two-slot LHS/RHS segment geometry; every actual
+    load, compute read, ACC write and drain is checked by the same engine.
+    """
     if type(admission) is not DenseSegmentedAdmission:
         raise ValueError("segmented pipeline needs explicit combined execution admission")
     admission.__post_init__()
     if (admission.overlap.hardware_identity != adapter.configuration_identity
             or admission.overlap.numerical_policy_identity != adapter.numerical_policy_identity):
         raise ValueError("segmented law differs from original selected adapter")
-    _assignment(problem, block, resources, storage)
+    _assignment(problem, block, resources, storage, streamed=streamed)
     bound = replace(admission.overlap,
                     max_issued_compute_pairs=min(admission.overlap.max_issued_compute_pairs,
                                                  admission.reduction.max_issued_compute_pairs),
@@ -500,7 +596,9 @@ def verify_dense_segmented_pipeline(
         bias_source=bias_source, ordered_accumulator_commits=True, source_phase_fission=True)
     report.update(schema="merlin.dense_segmented_pipeline.v1", admission=asdict(admission),
                   ordered_accumulator_commits=admission.qualification_identity,
-                  retained_operand="lhs", segment_k_tiles=block.k)
+                  retained_operand="none" if streamed else "lhs", segment_k_tiles=block.k)
+    if streamed:
+        report["streamed_operands"] = ["lhs", "weight"]
     return report
 
 
@@ -520,6 +618,11 @@ class DenseSegmentedPipelineResult:
     bias_source: object = None
     readout_qualification_identity: str | None = None
     checked_boundary_sha256: str | None = None
+    pipeline_kind: str = RETAINED_LHS_KIND
+
+    @property
+    def streamed(self):
+        return self.pipeline_kind == STREAMED_KIND
 
     def revalidate(self):
         from hashlib import sha256
@@ -527,6 +630,9 @@ class DenseSegmentedPipelineResult:
 
         from merlin.compile.scheduling.library_sources import shared_library_sources
 
+        recorded = (self.realization.get("schedule_ir") or {}).get("pipeline_kind", RETAINED_LHS_KIND)
+        if self.pipeline_kind not in SEGMENTED_KINDS or recorded != self.pipeline_kind:
+            raise ValueError("segmented result differs from its checked operand geometry kind")
         if (self.kernel.digest() != self.checked_kernel_sha256
                 or _digest(asdict(self.admission)) != self.checked_admission_sha256
                 or sha256(Path(__file__).read_bytes()).hexdigest() != self.checked_owner_sha256
@@ -592,15 +698,18 @@ def schedule_dense_segmented_pipeline(
     decision = read_dense_schedule_plan(
         schedule_plan, problem, resources, storage, adapter, source_identity=source_identity,
         dtypes=dtypes, static_budget=static_budget, output_readout=output_readout, bias_source=bias_source)
-    if (decision.pipeline_kind != "retained_lhs_segmented_k" or decision.pipeline_prefetch is None
+    if (decision.pipeline_kind not in SEGMENTED_KINDS or decision.pipeline_prefetch is None
             or decision.pipeline_issue_order not in SEGMENTED_ISSUE_ORDERS):
         raise ValueError("segmented consumer requires its exact explicit typed pipeline decision")
+    streamed = decision.pipeline_kind == STREAMED_KIND
+    if streamed and decision.pipeline_issue_order != "compute_then_prefetch":
+        raise ValueError("streamed segments support only the explicit compute-then-prefetch issue order")
     kernel = build_dense_segmented_pipeline(
         problem, decision.block, resources, decision.storage, adapter, name=name, dtypes=dtypes,
         prefetch=decision.pipeline_prefetch, outer_order=decision.outer_order,
         window_offsets=decision.pipeline_window_offsets, output_readout=output_readout, bias_source=bias_source,
         issue_order=(OUTPUT_GROUP_PREFETCH if decision.pipeline_issue_order == OUTPUT_GROUP_PREFETCH
-                     else "compute_then_prefetch"))
+                     else "compute_then_prefetch"), streamed=streamed)
     issue_report = None
     if decision.pipeline_issue_order == OUTPUT_GROUP_PREFETCH:
         issue_report = dict(schema="merlin.segmented_output_group_lookahead.v1", rhs_slots=2,
@@ -623,7 +732,8 @@ def schedule_dense_segmented_pipeline(
     check_dense_schedule_commands(decision, sum(1 for _ in _calls(kernel.body)), static_budget)
     report = verify_dense_segmented_pipeline(
         kernel, problem, decision.block, resources, decision.storage, adapter, admission,
-        static_budget=static_budget, timeout_ms=timeout_ms, output_readout=output_readout, bias_source=bias_source)
+        static_budget=static_budget, timeout_ms=timeout_ms, output_readout=output_readout, bias_source=bias_source,
+        streamed=streamed)
     report["frontier_issue"] = issue_report
     report["loop_transforms"] = dict(
         source_kernel_sha256=transform_source, actual_kernel_sha256=kernel.digest(),
@@ -641,7 +751,8 @@ def schedule_dense_segmented_pipeline(
         sha256(Path(__file__).read_bytes()).hexdigest(), tuple(sorted(shared_library_sources(version=15).items())),
         output_readout, bias_source, readout_qualification_identity,
         _digest((None if output_readout is None else asdict(output_readout),
-                 None if bias_source is None else asdict(bias_source), readout_qualification_identity)))
+                 None if bias_source is None else asdict(bias_source), readout_qualification_identity)),
+        decision.pipeline_kind)
     result.revalidate()
     return result
 
@@ -668,9 +779,21 @@ def admit_segmented_tile_loads(
         raise ValueError("segmented wide loads require their original checked combined-law result")
     return _admit_dense_tile_loads(
         original, proposal, problem, block, resources, storage, adapter,
-        verifier=verify_dense_segmented_pipeline, project=project, encode_band=encode_band,
+        verifier=segmented_verifier(original), project=project, encode_band=encode_band,
         static_budget=static_budget, timeout_ms=timeout_ms, max_static_nodes=max_static_nodes,
     )
+
+
+def segmented_verifier(result):
+    """The unchanged combined-law verifier bound to the result's checked geometry kind."""
+    from functools import partial
+
+    if type(result) is not DenseSegmentedPipelineResult:
+        raise ValueError("segmented verifier needs its original checked combined-law owner")
+    result.revalidate()
+    if not result.streamed:
+        return verify_dense_segmented_pipeline
+    return partial(verify_dense_segmented_pipeline, streamed=True)
 
 
 def batch_dense_segmented_readouts(
@@ -704,7 +827,7 @@ def batch_dense_segmented_readouts(
     report = verify_dense_segmented_pipeline(
         proposal, problem, block, resources, storage, adapter, admission,
         static_budget=static_budget, timeout_ms=timeout_ms,
-        output_readout=result.output_readout, bias_source=result.bias_source)
+        output_readout=result.output_readout, bias_source=result.bias_source, streamed=result.streamed)
     report["schedule_ir"] = result.realization["schedule_ir"]
     report["frontier_issue"] = result.realization.get("frontier_issue")
     report["input_schedule"] = result.realization

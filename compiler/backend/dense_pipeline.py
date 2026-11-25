@@ -204,6 +204,12 @@ def _retained_schedule(m,k,n,bias,column_scales,segmented,geometry,storage_split
     source=hashlib.sha256(json.dumps({'m':m,'k':k,'n':n,'bias':bias,'dtype':['i8','i8','i32']},sort_keys=True).encode()).hexdigest()
     plan=make_dense_schedule_plan(p,r,s,a,source_identity=source,dtypes=('i8','i8','i32'),static_budget=128,block_tiles=(block.m,block.k,block.n),outer_order=residency['outer_order'],loop_transforms=transforms,pipeline_kind='retained_full_k',pipeline_prefetch=False,bias_source=bias_source)
     result=schedule_dense_pipeline(p,r,s,a,name='dense_retained',dtypes=('i8','i8','i32'),source_identity=source,external_buffers_disjoint=True,schedule_plan=plan,pipeline_admission=law,bias_source=bias_source,readout_mode='separate',static_budget=128)
+    initializer_receipt=None
+    if bias_source is not None and _initializer_batch_selection()=='on':
+        # Before causal readout: the batcher consumes the original checked
+        # retained owner; every later consumer rechecks under its admission.
+        result,initializer_receipt=_batch_initializers(result,p,block,r,s,a,law)
+        law=result.admission
     if ready_readout:
         from .dense_ready import admit_causal_readout
         result=admit_causal_readout(result,p,block,r,s,a)
@@ -218,7 +224,44 @@ def _retained_schedule(m,k,n,bias,column_scales,segmented,geometry,storage_split
         from .dense_rhs_transfers import select_rhs_block_transfers
         result,receipt=select_rhs_block_transfers(result,p,block,r,s,a)
         result.realization['rhs_block_transfers']=receipt
+    if initializer_receipt is not None:
+        result.realization['initializer_batch']=initializer_receipt
     return result,None
+
+
+def _initializer_batch_selection():
+    return knob('DENSE_INITIALIZER_BATCH',default='off',values=('off','on'),
+                root=Path(__file__).resolve().parents[1])
+
+
+def _batch_initializers(result,problem,block,resources,storage,adapter,law):
+    """Batch pure bias initializers over the block's pairwise-disjoint ACC tiles.
+
+    The bound is the selected output block (block.m*block.n private ACC tiles);
+    the shared batcher keeps every original call and operand in order, and the
+    retained verifier proves each batch's ACC rows disjoint and drained before
+    any staging, compute or readout. The admission names the ordered load-state
+    snapshot premise explicitly; nothing else in the retained law changes.
+    """
+    from merlin.compile.scheduling.dense_panel_readout import batch_dense_panel_initializers
+    budget=block.m*block.n
+    if budget<2:
+        return result,dict(applied=False,reason='one private accumulator tile per output block')
+    selected=replace(law,max_issued_initializations=budget,
+        initialization_configuration='ordered_snapshot_before_disjoint_accumulator_issue')
+    before=result.realization['dynamic_epoch_drains']
+    batched=batch_dense_panel_initializers(result,problem,block,resources,storage,adapter,selected,
+        static_budget=128,timeout_ms=30000)
+    receipt=dict(applied=True,max_issued_initializations=budget,
+        disjoint_accumulator_tiles=budget,
+        source_kernel_sha256=result.kernel.digest(),kernel_sha256=batched.kernel.digest(),
+        dynamic_epoch_drains_before=before,
+        dynamic_epoch_drains_after=batched.realization['dynamic_epoch_drains'],
+        groups=batched.realization['initializer_batching']['groups'],
+        admission=dict(initialization_configuration=selected.initialization_configuration,
+            max_issued_initializations=budget),
+        completion='one full drain after each batch, before any staging/compute/readout consumer')
+    return batched,receipt
 
 
 def _record_geometry(result,geometry,block,problem,resources,storage):

@@ -185,10 +185,11 @@ def make_dense_schedule_plan(
         pipeline_issue_order is not None or pipeline_window_offsets is not None or pipeline_kind is not None
     ):
         raise ValueError("panel issue order or windows require an explicit executable panel pipeline decision")
-    if pipeline_kind not in (None, "two_window", "retained_full_k", "retained_lhs_segmented_k"):
+    if pipeline_kind not in (None, "two_window", "retained_full_k", "retained_lhs_segmented_k",
+                             "streamed_segmented_k"):
         raise ValueError("unsupported executable panel pipeline kind")
     retained = pipeline_kind == "retained_full_k"
-    segmented = pipeline_kind == "retained_lhs_segmented_k"
+    segmented = pipeline_kind in ("retained_lhs_segmented_k", "streamed_segmented_k")
     if retained and (
         pipeline_prefetch is not False or pipeline_issue_order is not None or pipeline_window_offsets is not None
     ):
@@ -210,6 +211,7 @@ def make_dense_schedule_plan(
                 name=name, dtypes=dtypes, prefetch=pipeline_prefetch, outer_order=outer_order,
                 output_readout=output_readout, bias_source=bias_source, window_offsets=pipeline_window_offsets,
                 issue_order="compute_then_prefetch" if pipeline_issue_order is None else pipeline_issue_order,
+                streamed=pipeline_kind == "streamed_segmented_k",
             )
         else:
             kernel = (
@@ -362,7 +364,7 @@ def read_dense_schedule_plan(
                 else "compute_then_prefetch"
             )
         )
-        if pipeline_kind == "retained_lhs_segmented_k":
+        if pipeline_kind in ("retained_lhs_segmented_k", "streamed_segmented_k"):
             from .dense_segmented_pipeline import SEGMENTED_ISSUE_ORDERS as supported_issue_orders
         else:
             from .dense_panel_pipeline import ISSUE_ORDERS as supported_issue_orders

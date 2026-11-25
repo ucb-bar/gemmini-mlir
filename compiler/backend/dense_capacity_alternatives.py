@@ -80,4 +80,14 @@ def execute_segmented_alternative(m, k, n, bias, column_scales, retained, refusa
         'policy': selected.receipt}
     if schedule is not None:
         schedule.realization['capacity_family_alternative'] = receipt
+    from .dense_traffic_family import traffic_family_selection, select_requested_traffic
+    mode = traffic_family_selection()
+    if mode != 'off':
+        # Opt-in third candidate; the predicate choice above is the tie preference.
+        schedule, selected_refusal, _, traffic = select_requested_traffic(
+            source, candidates, name, mode=mode)
+        receipt = dict(receipt, selected=traffic['selected'], traffic_family=traffic)
+        if schedule is not None:
+            schedule.realization['capacity_family_alternative'] = receipt
+            schedule.realization['traffic_family_selection'] = traffic
     return schedule, selected_refusal, receipt

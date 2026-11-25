@@ -53,16 +53,21 @@ class DenseRhsTransferResult:
   self.revalidate();return result
 
 
-def select_rhs_block_transfers(original,problem,block,resources,storage,adapter,*,consumer=None):
+def select_rhs_block_transfers(original,problem,block,resources,storage,adapter,*,consumer=None,roles=('weight',)):
  """Return final checked wide calls, or preserve the exact incumbent.
 
  Every proposed command is projected from its real fields, expanded into ALL
  primitive bands, and rechecked against source storage/lifetime/epoch contracts.
  The primitive one-band tail is unchanged. Source pitches/configuration and
  block stride remain the same original channel state in the terminal encoder.
+ ``roles`` may explicitly add 'lhs': adjacent K tiles of one LHS row block
+ whose owner lays them out in consecutive DIM-row chunks use the same law
+ with the LHS pitch; the same final expansion check applies.
  """
  original.revalidate()
- if problem.tile_n!=isa.DIM or block.n<2:
+ if type(roles) is not tuple or not roles or any(r not in ('weight','lhs') for r in roles):
+  raise ValueError('block DMA roles must be an explicit subset of weight and lhs')
+ if problem.tile_n!=isa.DIM or block.n<2 and roles==('weight',):
   return original,{'applied':False,'reason':'no adjacent primitive N tiles in a panel'}
  identity=sha256(repr(sorted(REFERENCE_FILES.items())).encode()).hexdigest()
  def project(call):
@@ -81,8 +86,9 @@ def select_rhs_block_transfers(original,problem,block,resources,storage,adapter,
   op=replace(op,block=(op.block[0],op.block[1]+_quotient(offset,isa.DIM)),
    dram_col=col,row=band.local_row,rows=band.rows,cols=band.columns)
   return adapter.encode(op)
+ selected={'gemmini_mvin_'+role for role in roles}
  proposal,proposal_report=propose_tile_load_coalescing(original.kernel,
-  project=lambda call:project(call) if call.instr=='gemmini_mvin_weight' else None,
+  project=lambda call:project(call) if call.instr in selected else None,
   encode=encode,max_tiles=4,coalesce_tail=True)
  if not proposal_report['changes']:return original,dict(applied=False,proposal=proposal_report)
  from merlin.compile.scheduling.dense_ready_readout import DenseReadyReadoutResult,admit_ready_readout_tile_loads
