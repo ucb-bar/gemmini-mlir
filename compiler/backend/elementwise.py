@@ -2,6 +2,9 @@
 
 No tensor arithmetic is performed on the host: the host loops issue DMA commands.
 The numeric admission check enumerates the public i8 domain at compile time.
+``ELEMENTWISE_BATCHES=on`` replaces the serial per-tile loops below with the
+checked capacity-bounded epochs of ``elementwise_batches.py``; ``off`` (the
+default) emits exactly the serial schedule.
 """
 from __future__ import annotations
 
@@ -81,6 +84,17 @@ def _tiles(ctx, count, body):
         body(full + rows * 16, 1, cols)
 
 
+def _batched(ctx, attributes, loads, dst, count, *, full_readout=False):
+    """Optional checked ELEMENTWISE_BATCHES route over the same flattened tiles.
+
+    Returns None without emitting anything unless the knob selects ``on`` and
+    the batched program is proved; the serial loop below is then unchanged.
+    """
+    from . import elementwise_batches as EB
+    layout = EB.Layout(tuple(EB.Operand(count, 16) for _ in loads), count, 16)
+    return EB.try_emit(ctx, attributes, layout, loads, dst, full_readout=full_readout)
+
+
 def _validate_epilogue(attributes, *, allow_scale=True):
     epilogue = attributes.get('epilogue', [])
     allowed = {'relu', 'acc_scale'} if allow_scale else {'relu'}
@@ -108,12 +122,16 @@ def lower_movement(ctx, operands, attributes):
         raise ElementwiseError('raw i32 readout does not apply scale or activation')
     ctx.emit(*isa.config_ld(16 * (1 if inp == 'i8' else 4), shrink=inp == 'i8'))
     ctx.emit(*isa.config_st(16 * (1 if out == 'i8' else 4), scale=scale, activation=activation))
+    count = math.prod(_shape(ctx, src))
+    if _batched(ctx, attributes, ((src, 0),), dst, count, full_readout=out == 'i32'):
+        ctx.fence()
+        return
     def tile(offset, rows, cols):
         ctx.emit(*isa.mvin(ctx.ptr(src, offset), isa.acc_addr(0), rows=rows, cols=cols))
         ctx.fence()  # Finish the accumulator write before readout reads it.
         ctx.emit(*isa.mvout(ctx.ptr(dst, offset), isa.acc_addr(0, full=out == 'i32'), rows=rows, cols=cols))
         ctx.fence()  # Finish readout before the next tile reuses these rows.
-    _tiles(ctx, math.prod(_shape(ctx, src)), tile)
+    _tiles(ctx, count, tile)
     ctx.fence()
 
 
@@ -131,6 +149,9 @@ def lower_residual(ctx, operands, attributes):
     ctx.emit(*isa.config_ld(16, channel=0, scale=proof['lhs_load_f32'], shrink=True))
     ctx.emit(*isa.config_ld(16, channel=1, scale=proof['rhs_load_f32'], shrink=True))
     ctx.emit(*isa.config_st(16, scale=proof['readout_scale_f32'], activation=activation))
+    if _batched(ctx, attributes, ((lhs, 0), (rhs, 1)), dst, math.prod(shape)):
+        ctx.fence()
+        return proof
     def tile(offset, rows, cols):
         ctx.emit(*isa.mvin(ctx.ptr(lhs, offset), isa.acc_addr(0), rows=rows, cols=cols, channel=0))
         # Independent DMA queues may release younger loads at issue. The seed
@@ -168,6 +189,12 @@ def lower_bias(ctx, operands, attributes):
     ctx.emit(*isa.config_ld(n * 4, channel=0, shrink=False))
     ctx.emit(*isa.config_ld(0, channel=1, shrink=False))
     ctx.emit(*isa.config_st(n * 4))
+    from . import elementwise_batches as EB
+    layout = EB.Layout((EB.Operand(m * n, n), EB.Operand(n, 0, n)), m * n, n)
+    if EB.try_emit(ctx, attributes, layout, ((src, 0), (bias, 1)), dst, full_readout=True,
+                   kind='column_bias', extra=(m, n)):
+        ctx.fence()
+        return
     fb = ctx.fb
     def emit_tile(row, col, rows, cols):
         row = fb.const(row) if isinstance(row, int) else row
