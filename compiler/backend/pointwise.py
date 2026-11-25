@@ -71,6 +71,46 @@ def can_lower_pointwise(ctx,ifm,rhs,dst,attributes=None):
         return False
 
 
+def pointwise_row_occupancy(ctx,ifm,attributes=None):
+    """Primitive M passes of a 1x1 source: convolution rows vs the dense view.
+
+    A counted convolution input run may not cross an original output row
+    (``CountedConvolutionPlan`` requires ``row_tile <= OW``), so every output
+    row needs ``ceil(OW/DIM)`` array passes and a short row leaves the
+    remaining PE rows idle. The contiguous NHWC dense view flattens
+    batch*OH*OW pixels and needs only ``ceil(pixels/DIM)`` passes for the same
+    products. Returns ``(convolution_passes, dense_passes)``; shape only.
+    """
+    shape=tuple(ctx.spec(ifm)['shape'])
+    attrs=attributes or {}
+    padding=tuple(attrs.get('padding',(0,0,0,0)))
+    if len(padding)==2:
+        padding=(*padding,*padding)
+    window=Window2D(shape,tuple(attrs['kernel'][:2]),tuple(attrs.get('stride',(1,1))),
+        tuple(attrs.get('dilation',(1,1))),padding)
+    oh,ow=window.output_spatial
+    rows=shape[0]*oh
+    convolution=rows*(-(-ow//isa.DIM))
+    dense=-(-(rows*ow)//isa.DIM)
+    return convolution,dense
+
+
+def prefers_pointwise_dense(ctx,ifm,rhs,dst,attributes=None):
+    """Utilization rule: an admitted dense view needs strictly fewer M passes.
+
+    Both routes perform the identical products and readout; only the number of
+    partially occupied primitive row tiles differs. Equal pass counts (for
+    example output widths that are a multiple of DIM) keep the incumbent.
+    """
+    if not can_lower_pointwise(ctx,ifm,rhs,dst,attributes):
+        return False
+    try:
+        convolution,dense=pointwise_row_occupancy(ctx,ifm,attributes)
+    except (KeyError,TypeError,ValueError):
+        return False
+    return dense<convolution
+
+
 def lower_pointwise(ctx,ifm,rhs,dst,attributes=None):
     """Lower an admitted source via the existing dense terminal path.
 

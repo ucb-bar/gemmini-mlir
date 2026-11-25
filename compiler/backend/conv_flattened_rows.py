@@ -29,6 +29,41 @@ from . import isa
 from .dense_readout import store_tile
 
 
+_HARDWARE='gemmini-fire-aligned-b8ff28edc096392c'
+_NUMERIC='signed-i8-products-i32-source-ordered-readout'
+_QUALIFICATION='horizontal-prepared-private-panels-v1'
+
+
+def _choice(name,values):
+    from pathlib import Path
+    from merlin.compile.tuning_knobs import knob
+    return knob(name,default=values[0],values=values,root=Path(__file__).resolve().parents[1])
+
+
+def _row_block_choice():
+    return _choice('HORIZONTAL_ROW_BLOCKS',('1','capacity'))
+
+
+def _epoch(panels):
+    from .conv_epochs import epoch_admissions
+    from merlin.compile.scheduling.convolution_exploration import ConvolutionExplorationSource
+    p=panels.source
+    source=ConvolutionExplorationSource(p,panels.column_intervals,p.identity)
+    _,epoch,_,ordering=epoch_admissions(source,_HARDWARE,_NUMERIC,_QUALIFICATION,complete_reduction=True)
+    return epoch,ordering
+
+
+def _group_compute_pairs(panels):
+    # Every group issues reduction_tiles x column blocks x row blocks
+    # preload/compute pairs between its ready and last-use full drains.
+    return max(2,panels.reduction_tiles*len(panels.column_intervals)*panels.row_blocks)
+
+
+def _epoch_row_block_limit(panels):
+    epoch,_=_epoch(panels)
+    return max(1,epoch.max_compute_pairs//(panels.reduction_tiles*len(panels.column_intervals)))
+
+
 @dataclass(frozen=True)
 class _Prepared:
     panels: object
@@ -106,6 +141,16 @@ def _prepare(ctx, ifm, rhs, dst, attributes):
         panels=plan_horizontal_convolution_panels(source,max_row_blocks=1,
             maximum_transfer_columns=4*isa.DIM,private_rows_owned=True)
         if panels is None:return None
+        if _row_block_choice()=='capacity':
+            # The shared planner bounds row blocks by pixels, ACC rows and
+            # operand rows. The admitted compute epoch additionally bounds the
+            # pairs issued between the group-ready and last-use drains.
+            limit=_epoch_row_block_limit(panels)
+            if limit>1:
+                wider=plan_horizontal_convolution_panels(source,max_row_blocks=limit,
+                    maximum_transfer_columns=4*isa.DIM,private_rows_owned=True,
+                    column_intervals=panels.column_intervals)
+                if wider is not None:panels=wider
         # A coordinate view, not a materialized padded/transposed tensor. Its
         # valid-window runs advance original output Y at fixed original X.
         boundary_gather=ConvolutionGatherRuns(
@@ -262,7 +307,7 @@ def _emit_boundary(prepared,builder,lower,complete):
         complete('vertical_boundary_rhs_last_use',{})
 
 
-def _emit_complete(prepared, builder, lower, complete):
+def _emit_complete(prepared, builder, lower, complete, before_store=None):
     """Consume the flattened interior and the original boundary partitions."""
     from merlin.compile.scheduling.affine_gather_runs import (
         ConvolutionGatherRuns,emit_convolution_gather_runs,
@@ -285,7 +330,9 @@ def _emit_complete(prepared, builder, lower, complete):
         if kind=='load_horizontal_input':
             _input_fragments(panels,builder,f,lambda x:lower('load_input',x),
                 original_window=w,input_x=prepared.input_x)
-        elif kind in ('initialize_bias','store'):remap_exit(kind,f)
+        elif kind in ('initialize_bias','store'):
+            if kind=='store' and before_store is not None:before_store(1)
+            remap_exit(kind,f)
         else:lower(kind,f)
     result=emit_horizontal_convolution_panels(panels,builder,interior,complete)
     end=prepared.first_column+iw
@@ -307,6 +354,28 @@ def lower(ctx, ifm, rhs, dst, attributes):
     panels,attrs,zero_seed=prepared.panels,prepared.attributes,prepared.zero_seed
     p=panels.source;co=p.output_channels;fb=ctx.fb;control=FnBuilderControlAdapter(fb)
     bias,init=attrs.get('bias'),attrs.get('accumulator_init')
+    grouped=None
+    if _choice('HORIZONTAL_GROUPED_STORES',('off','on'))=='on':
+        # Identical-CONFIG_ST store groups (the conv_uniform_stores pattern):
+        # after a real producer drain, one exact store configuration is held
+        # unchanged by every store of the group until its original last-use
+        # drain; per-store configuration and completion fences are elided
+        # under the selected in-order store-completion admission.
+        from .column_batches import _admission
+        from .dense_ready import uniform_store_command
+        from .conv_uniform_stores import _Terminal
+        grouped=dict(configured=None,groups=0,stores=0,admission=_admission())
+        dtype=ctx.spec(dst)['dtype']
+    def group_store(pitch):
+        # Called at group (not branch) level before any of the group's
+        # stores, so the drain and configuration execute unconditionally.
+        command=uniform_store_command(attrs,co*pitch,dtype)
+        if grouped['configured']!=command:
+            ctx.fence()
+            ctx.emit(*command)
+            grouped['configured']=command
+            grouped['groups']+=1
+        return command
     ctx.fence()
     ctx.emit(*isa.config_ex(dataflow=1))
     ctx.emit(*isa.config_ld(co,channel=1))
@@ -335,7 +404,10 @@ def lower(ctx, ifm, rhs, dst, attributes):
                 ctx.emit(*isa.mvin(pointer,isa.acc_addr(f['accumulator_row'],accumulate=bool(init),fb=fb),
                     f['rows'],f['columns'],channel=2,fb=fb))
         elif kind=='compute':
-            if not f.get('fresh_weights',True):
+            # A later row block of the same slot/column (fresh_weights False)
+            # still preloads its weights from the immutable RHS rows: this
+            # adapter claims no array stay, only an identical fresh reload.
+            if not f.get('fresh_weights',True) and prepared.panels.row_blocks==1:
                 raise ValueError('horizontal adapter has no array stay admission')
             def product(accumulate):
                 acc=isa.acc_addr(f['accumulator_row'],accumulate=accumulate,fb=fb)
@@ -360,20 +432,27 @@ def lower(ctx, ifm, rhs, dst, attributes):
             # The common encoder applies the exact same requantization/ReLU.
             # Enlarging n expresses DRAM row pitch only; accumulator rows and
             # columns remain the original primitive tile, with uniform scale.
-            store_tile(ctx,dst,f['accumulator_row'],f['rows'],f['columns'],co*pitch,
-                row,column,attrs)
+            if grouped is None:
+                store_tile(ctx,dst,f['accumulator_row'],f['rows'],f['columns'],co*pitch,
+                    row,column,attrs)
+            else:
+                command=group_store(pitch)
+                terminal=_Terminal(ctx,command,False)
+                store_tile(terminal,dst,f['accumulator_row'],f['rows'],f['columns'],co*pitch,
+                    row,column,attrs,completion=terminal.complete)
+                terminal.finish()
+                grouped['stores']+=1
         else:raise ValueError('unknown horizontal convolution effect '+kind)
     # Reuse the selected execute-pair ordering evidence, bound to this original
     # source. It grants no array retention or DMA issue/completion shortcuts:
     # every shared panel-ready/last-use callback is a real full drain.
-    from .conv_epochs import epoch_admissions
-    from merlin.compile.scheduling.convolution_exploration import ConvolutionExplorationSource
-    source=ConvolutionExplorationSource(p,panels.column_intervals,p.identity)
-    _,epoch,_,ordering=epoch_admissions(source,'gemmini-fire-aligned-b8ff28edc096392c',
-        'signed-i8-products-i32-source-ordered-readout','horizontal-prepared-private-panels-v1',
-        complete_reduction=True)
-    epoch.require(max(2,panels.reduction_tiles*len(panels.column_intervals)))
-    receipt=_emit_complete(prepared,control,emit,lambda kind,fields:ctx.fence())
+    epoch,ordering=_epoch(panels)
+    epoch.require(_group_compute_pairs(panels))
+    def complete(kind,fields):
+        if grouped is not None:grouped['configured']=None
+        ctx.fence()
+    receipt=_emit_complete(prepared,control,emit,complete,
+        before_store=None if grouped is None else group_store)
     ctx.fence()
     receipt=dict(receipt,mechanism='contiguous_horizontal_reduction_panels',
         physical_input_transfer='primitive-width affine row runs; vertical device zero source',
@@ -382,6 +461,16 @@ def lower(ctx, ifm, rhs, dst, attributes):
         ordering=ordering,zero_initializer=zero_seed,accumulator_init=bool(init),
         original_tap_tiles=p.window.kernel[0]*p.window.kernel[1]*((p.window.input_shape[-1]+isa.DIM-1)//isa.DIM),
         emitted_reduction_tiles=panels.reduction_tiles)
+    if _row_block_choice()=='capacity':
+        receipt['row_block_selection']=dict(choice='capacity',row_blocks=panels.row_blocks,
+            group_compute_pairs=_group_compute_pairs(panels),epoch_max_compute_pairs=epoch.max_compute_pairs,
+            accumulator_rows=panels.accumulator_rows,operand_rows=panels.operand_rows,
+            bound='min(planner pixels/ACC/operand capacity, admitted epoch pairs // pairs per row block)')
+    if grouped is not None:
+        receipt['grouped_stores']=dict(mechanism='checked_identical_config_store_groups',
+            static_store_groups=grouped['groups'],static_stores=grouped['stores'],
+            admission=grouped['admission'],
+            completion='real producer drain before each group configuration; original group last-use drain retained')
     ctx.metadata.setdefault('convolution_flattened_rows',[]).append(receipt)
     return receipt
 

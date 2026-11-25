@@ -111,6 +111,24 @@ def compile_buffer(buffer, *, symbol="kernel_entry"):
                         from .pooling import lower_pool
                         lower_pool(ctx, dest, a["dst"], attrs)
                     continue
+            # Unit-stride unpadded 1x1 sources: convolution row tiles cannot
+            # cross an output row, so short rows leave PE rows idle. When the
+            # admitted dense view needs strictly fewer primitive M passes, it
+            # precedes the remaining convolution routes (general rule; see
+            # pointwise.prefers_pointwise_dense).
+            pointwise_priority = knob('POINTWISE_DENSE_PRIORITY', default='off', values=('off', 'on'), root=Path(__file__).resolve().parent.parent)
+            if pointwise_priority == 'on' and knob('POINTWISE_DENSE', default='off', values=('off', 'on'), root=Path(__file__).resolve().parent.parent) == 'on':
+                from .pointwise import prefers_pointwise_dense, pointwise_row_occupancy, lower_pointwise
+                if prefers_pointwise_dense(ctx, a["ifm"], rhs, dest, producer_attrs):
+                    receipt = lower_pointwise(ctx, a["ifm"], rhs, dest, producer_attrs)
+                    ctx.metadata.setdefault('pointwise_dense_priority', []).append(dict(
+                        rule='dense M passes < convolution M passes (row tiles cannot cross an output row)',
+                        passes=dict(zip(('convolution', 'dense'), pointwise_row_occupancy(ctx, a["ifm"], producer_attrs))),
+                        source_view=list(receipt['source_view']['dimensions'])))
+                    if dest != a["dst"]:
+                        from .pooling import lower_pool
+                        lower_pool(ctx, dest, a["dst"], attrs)
+                    continue
             channel_phases = knob('CONV_CHANNEL_PHASES', default='off', values=('off', 'on'), root=Path(__file__).resolve().parent.parent)
             if channel_phases == 'on':
                 from .conv_channel_phases import lower as lower_channel_phases

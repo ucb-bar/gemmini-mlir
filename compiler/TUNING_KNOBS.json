@@ -57,6 +57,14 @@
       ],
       "mechanism": "pointwise_convolution_dense_view"
     },
+    "POINTWISE_DENSE_PRIORITY": {
+      "values": [
+        "off",
+        "on"
+      ],
+      "mechanism": "pointwise_convolution_dense_view",
+      "note": "With POINTWISE_DENSE=on, route an admitted unpadded unit-stride 1x1 convolution to the dense view before channel phases/horizontal/ordinary convolution when its flattened pixels need strictly fewer DIM-row passes than output-row-bounded convolution tiles."
+    },
     "COLUMN_READOUT_BATCHING": {
       "values": [
         "off",
@@ -112,6 +120,22 @@
         "on"
       ],
       "mechanism": "checked_horizontal_convolution_panels"
+    },
+    "HORIZONTAL_ROW_BLOCKS": {
+      "values": [
+        "1",
+        "capacity"
+      ],
+      "mechanism": "checked_horizontal_convolution_panels",
+      "note": "Horizontal-convolution spatial row blocks per staged group: one (incumbent), or the shared planner's pixel/ACC/operand capacity bound further limited by the admitted compute-epoch pair budget."
+    },
+    "HORIZONTAL_GROUPED_STORES": {
+      "values": [
+        "off",
+        "on"
+      ],
+      "mechanism": "epilogue_store_path",
+      "note": "Horizontal-convolution stores: one producer drain and one identical CONFIG_ST per store group, no per-store fences, original group last-use drain retained."
     },
     "CONV_CHANNEL_PHASES": {
       "values": [
