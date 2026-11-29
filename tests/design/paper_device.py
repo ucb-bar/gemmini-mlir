@@ -55,13 +55,18 @@ def run_case(case, args, design, lower):
     }
     directory = args.out / name
     directory.mkdir()
+    products = case.get("products", [])
+    raw_product = len(products) == 1 and products[0]["scale"] is None
     try:
         kernel = lower(source, design)
     except ValueError as exc:
+        if raw_product:
+            raise AssertionError(
+                f"{name}: expected raw matrix lowering failed"
+            ) from exc
         row.update(status="backend_refused", reason=str(exc))
     else:
-        products = case.get("products", [])
-        if len(products) != 1 or products[0]["scale"] is not None:
+        if not raw_product:
             raise ValueError(f"{name}: accepted kernel needs an additional grading ABI")
         product = products[0]
         lhs, rhs, output = (product[key] for key in ("lhs", "rhs", "output"))
