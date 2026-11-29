@@ -10,20 +10,22 @@ on datasets and stateful sessions need their respective separate tests.
 """
 
 import argparse
-from collections import Counter
 import hashlib
 import importlib.util
 import json
 import operator
 import os
 import sys
+from collections import Counter
 from pathlib import Path
 
 import numpy as np
 import torch
-from safetensors.torch import load_file
-from torch.ao.quantization.fx import _decomposed  # noqa: F401  -- registers quantized_decomposed ops
 import yaml
+from safetensors.torch import load_file
+from torch.ao.quantization.fx import (
+    _decomposed,  # noqa: F401  -- registers quantized_decomposed ops
+)
 
 
 def read_json(path):
@@ -97,14 +99,15 @@ def evaluate_nodes(nodes, bindings, subgraphs, census, resolve):
         for value in [node["args"], *node["kwargs"].values()]:
             argument(value, lambda key: uses.update([key]))
     live = {}
+    consumed = []
     arg_index = 0
+
+    def lookup(key):
+        consumed.append(key)
+        return live[key]
+
     for node in nodes:
-        consumed = []
-
-        def lookup(key):
-            consumed.append(key)
-            return live[key]
-
+        consumed.clear()
         args = argument(node["args"], lookup)
         kwargs = {k: argument(v, lookup) for k, v in node["kwargs"].items()}
         if node["op"] == "placeholder":
