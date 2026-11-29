@@ -72,3 +72,14 @@ The October 26 `fresh4` and `fresh5` runs selected the same 159 core capsules. T
     --framework "$history/build/run-frameworks/34601c689378" \
     --backend-python "$backend_python" --out ../merlin/out/design-derivation/historical-replay/october-26-core
 ```
+
+### Representative sections from a captured application
+
+Use a study from `merlin design capture` with its stored bundle and prepared phase. This example selects up to three signed matrix products followed by a float cast, preferring different M/K/N shapes. It evaluates the parent phase on its recorded arguments, saves both operands and both results at each site, and checks them against PyTorch, the exported program and model2MLIR. The phase and workload come from the application's declarations. The section pattern lives in the test producer.
+
+```sh
+"$py" tests/design/workload_sections.py ../merlin/examples/designs/gemmini/spec \
+    "$study" model "$TMPDIR/resnet50-sections" --count 3 --seed 1
+```
+
+Run `"$py" -m pytest "$TMPDIR/resnet50-sections/test_sections.py"` to replay the materialized tests. Each `op-*/` directory contains the reloadable PyTorch export, ATen listing, MLIR and the four tensors. The `sections.json` manifest links the parent operation indices, ATen sites and hashes to the captured model. These tests run on the host.
