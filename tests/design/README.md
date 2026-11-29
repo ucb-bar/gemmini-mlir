@@ -24,3 +24,39 @@ python tests/design/paper_cases.py --study "$GEMMINI_PAPER_STUDY" \
 ```
 
 The CLI accepts repeated `--case` selections and uses a fresh output directory. It writes the original interface MLIR, the exported ATen program, the converted MLIR, device candidate regions, and a comparison receipt per case. Eager PyTorch and the exported graph are both checked against every historical output tensor. The optional `--native` also compiles that MLIR through the host LLVM toolchain and checks the resulting machine code's outputs. Device execution requires a separate Gemmini backend run.
+
+## Replay the October final campaign
+
+The frozen roster has 158 entries. The test runners read each case's declared operation, operand bytes or stimulus, and historical reference. The 109 core entries include six model source checks and one required compiler refusal. The remaining entries cover 40 scalability capsules, three connected programs and six model phases. The 89-case timing study above has its own inputs and denominator.
+
+From the task's Gemmini worktree, the following commands reproduce the local artifacts. The PyTorch environment includes model2MLIR, TorchAO, NumPy, safetensors and PyYAML. The native-host checks also use the task's LLVM installation.
+
+```sh
+export TMPDIR="$(realpath ../.tmp)"
+export ATEN_CPU_CAPABILITY=default OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+export PYTHONDONTWRITEBYTECODE=1
+export PATH="/work/merlin/toolchains/llvm-a47bddcc/install/bin:$PATH"
+history=/work/merlin/tasks/el4-grader-throughput-20261024/merlin/out
+campaign="$history/runs/gemmini/phase1/cca-coverage-20261029-cca-exo-r3"
+calibration="$history/runs/gemmini/phase1/fresh10-tooling-20261028-r5-no-reference-kernels"
+framework="$history/build/run-frameworks/9c75aa8c0e02"
+instrument=/work/merlin/tasks/phase1-harness-v2/out/fire-aligned-spike-30mhz/runtime
+backend_python=/work/merlin/tasks/gemmini-shared-phase1-20261021/.tmp/phase1-runtime-v1/venv/bin/python
+py="$(realpath ../.tmp/m2m-frontend/venv)/bin/python"
+out="$(mktemp -d "$TMPDIR/october-replay-XXXXXXXX")"
+export PYTHONPATH="$(realpath ../model2mlir):$(realpath ../merlin/src)"
+"$py" tests/design/campaign_core.py --campaign "$campaign" --framework "$framework" \
+    --backend-python "$backend_python" --native --out "$out/core"
+"$py" tests/design/campaign_fused.py --run "$campaign" --calibration-run "$calibration" \
+    --out "$out/fused" --native
+PYTHONPATH="$framework/src:$framework/packages/merlin-experiments/src:$PYTHONPATH" \
+    "$py" tests/design/campaign_scale.py --campaign "$campaign" --out "$out/scale" --mlir
+"$py" tests/design/campaign_models.py "$campaign" "$out/models" --diagnose-silu
+"$py" tests/design/campaign_spike.py --campaign "$campaign" --framework "$framework" \
+    --instrument "$instrument" --calibration-run "$calibration" --out "$out/spike"
+"$py" tests/design/campaign_report.py --campaign "$campaign" --core "$out/core" \
+    --fused "$out/fused" --scale "$out/scale" --models "$out/models" --spike "$out/spike" \
+    --out ../merlin/out/design-derivation/historical-replay/campaign
+```
+
+The report joins on the original group and obligation ID and rejects duplicate or missing rows. Each row links to its October grade and fresh PyTorch comparison. Integer layer checks cover ties, saturation, bias order, per-column scaling, branching, state-setting preludes, batched products and returned layouts. The refusal test checks both the requested arithmetic in PyTorch and the reason returned by the frozen compiler. Each model phase includes the saved weights, scales and inputs for one invocation. The source, native-host and simulator receipts support different claims about that program. [Scalability fixtures and reference provenance](campaign_scale.md)
