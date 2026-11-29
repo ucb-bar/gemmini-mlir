@@ -212,7 +212,17 @@ def check(actual, golden, archive, spec):
     return checks
 
 
-def replay(folder, out, fill, backend_python, compiler, *, mlir=False, native=False):
+def replay(
+    folder,
+    out,
+    fill,
+    backend_python,
+    compiler,
+    *,
+    mlir=False,
+    native=False,
+    refusal_reason="no exact integer-shift requant",
+):
     spec = yaml.safe_load((folder / "capsule.yaml").read_bytes())
     golden = yaml.safe_load((folder / "golden.yaml").read_bytes())
     out.mkdir(parents=True, exist_ok=True)
@@ -310,7 +320,7 @@ def replay(folder, out, fill, backend_python, compiler, *, mlir=False, native=Fa
         if (
             buffer["commands"]
             or buffer["declined"]["op"] != "requant"
-            or "no exact integer-shift requant" not in buffer["declined"]["reason"]
+            or refusal_reason not in buffer["declined"]["reason"]
         ):
             raise AssertionError("frozen backend did not issue expected refusal")
         report["frozen_compiler_refusal"] = buffer["declined"]

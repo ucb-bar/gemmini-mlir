@@ -60,3 +60,15 @@ PYTHONPATH="$framework/src:$framework/packages/merlin-experiments/src:$PYTHONPAT
 ```
 
 The report joins on the original group and obligation ID and rejects duplicate or missing rows. Each row links to its October grade and fresh PyTorch comparison. Integer layer checks cover ties, saturation, bias order, per-column scaling, branching, state-setting preludes, batched products and returned layouts. The refusal test checks both the requested arithmetic in PyTorch and the reason returned by the frozen compiler. Each model phase includes the saved weights, scales and inputs for one invocation. The source, native-host and simulator receipts support different claims about that program. [Scalability fixtures and reference provenance](campaign_scale.md)
+
+### The earlier 159-core roster
+
+The October 26 `fresh4` and `fresh5` runs selected the same 159 core capsules. Their numerical fixtures have a common fingerprint, and the runner retains the historical status from each run. The October 29 final roster shares 100 of their case IDs. Use the same PyTorch and compiler environments as above.
+
+```sh
+"$py" tests/design/campaign_early.py \
+    --fresh4 "$history/runs/gemmini/phase1/gemmini-open-compiler-20261026-fresh4" \
+    --fresh5 "$history/runs/gemmini/phase1/gemmini-open-compiler-20261026-fresh5" \
+    --framework "$history/build/run-frameworks/34601c689378" \
+    --backend-python "$backend_python" --out ../merlin/out/design-derivation/historical-replay/october-26-core
+```
