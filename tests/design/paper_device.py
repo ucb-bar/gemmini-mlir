@@ -1,17 +1,18 @@
 """Lower frozen-paper PyTorch captures and compare Spike outputs with the original bytes."""
 
 import argparse
-from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
 import importlib.util
 import json
 import os
-from pathlib import Path
 import subprocess
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from paper_cases import CASES_SHA256, cases, digest, pinned
 
 from merlin.contracts import load_design
 from merlin.contracts.isa import decode
-from paper_cases import CASES_SHA256, cases, digest, pinned
 
 BACKEND = (
     Path(__file__).resolve().parents[2] / "conversion/input_to_matrix/raw_matmul.py"
@@ -46,12 +47,12 @@ def run_case(case, args, design, lower):
         or (capture / "input.mlir").read_bytes() != interface
     ):
         raise ValueError(f"{name}: paper interface or capture identity differs")
-    row = dict(
-        case_id=name,
-        family=case["family"],
-        mlir_sha256=record["mlir_sha256"],
-        interface_sha256=case["interface_sha256"],
-    )
+    row = {
+        "case_id": name,
+        "family": case["family"],
+        "mlir_sha256": record["mlir_sha256"],
+        "interface_sha256": case["interface_sha256"],
+    }
     directory = args.out / name
     directory.mkdir()
     try:
@@ -142,6 +143,7 @@ int main(void) {{
                 "run",
             ],
             capture_output=True,
+            check=False,
             env=tool_env,
             cwd=directory,
             timeout=args.timeout,
@@ -213,14 +215,14 @@ def main():
         rows = list(
             pool.map(lambda case: run_case(case, args, design, backend.lower), catalog)
         )
-    summary = dict(
-        cases_sha256=CASES_SHA256,
-        design_sha256=design.sha256,
-        backend_sha256=digest(BACKEND.read_bytes()),
-        counts=dict(Counter(r["status"] for r in rows)),
-        compared_elements=sum(r.get("elements", 0) for r in rows),
-        cases=[row["case_id"] + "/result.json" for row in rows],
-    )
+    summary = {
+        "cases_sha256": CASES_SHA256,
+        "design_sha256": design.sha256,
+        "backend_sha256": digest(BACKEND.read_bytes()),
+        "counts": dict(Counter(r["status"] for r in rows)),
+        "compared_elements": sum(r.get("elements", 0) for r in rows),
+        "cases": [row["case_id"] + "/result.json" for row in rows],
+    }
     (args.out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     print(json.dumps({key: value for key, value in summary.items() if key != "cases"}))
 
