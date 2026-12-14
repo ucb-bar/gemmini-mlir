@@ -12,3 +12,78 @@ These are kernel-provider comparisons with the same original host controller and
 The original paper compiler remains on `paper/refinement/exo-kernels-4plus4h`. Existing records directly under `experiment/` describe that historical compiler, not the modified compiler on this branch. New measurements and exact configuration inventories are under [experiment/full-model-optimization](experiment/full-model-optimization). Historical documents retained inside exported compiler snapshots are provenance records, not current release instructions.
 
 No weights, reference tensors, private controllers, or large execution artifacts are included in this repository. The guide identifies required external inputs and their expected hashes. Functional Spike checks establish numerical behavior. Performance numbers above come from FireSim, not retired-instruction counts.
+
+## Merlin experiment preparation
+
+With this repository on `PYTHONPATH` in the Merlin environment, generate the
+native backend for the spec's unseeded signed-i8, i32-readout DIM16 tile.
+
+```sh
+python -m compiler.generate_oot --design /path/to/gemmini/spec --out out/gemmini-oot
+merlin oot check out/gemmini-oot --design /path/to/gemmini/spec
+merlin oot compile out/gemmini-oot /path/to/interface.mlir --out out/compiled
+```
+
+The generated repository contains the dialects and bindings from the selected spec.
+Its conversion entries import the implementations from this checkout's `conversion/`
+tree. Merlin resolves the checkout from `MERLIN_GEMMINI_OOT_SOURCE` or the sibling
+`gemmini-mlir` directory when compiling or replaying a generated repository.
+
+The generated ISA uses scratchpad move-ins, weight preload, a product and
+full-accumulator move-out. A checked residency edge between consecutive tiles may
+reuse the weight in scratchpad and skip its second move-in. Merlin Notebook 02
+links the original PyTorch panels, ISA and LLVM stages, and Spike and Verilator
+checks for each schedule.
+
+### Mixed host and device baseline
+
+Compile a placed static interface with host tensor operations and rank-two
+or rank-three Gemmini dispatches:
+
+```sh
+python -m conversion.input_to_matrix.mixed path/to/interface.mlir \
+  --design examples/designs/gemmini/spec --out out/gemmini-mixed
+```
+
+The compiler lowers the host graph through LLVM and emits signed INT8 products
+with a completion fence. It accepts full i32 readout, broadcast accumulator
+bias, and an INT8 scaled readout with optional ReLU. Other operations follow
+their placement in the input graph. The generated
+`forward.o` uses Merlin's synchronous bare-pointer ABI. Link it with the Merlin
+RV64 host support and use the capture's bound weight layouts. The build receipt
+`mixed.json` records the input and artifact hashes, each device call and its shape,
+and the static host scratch requirement.
+
+Rank-three dispatches lower to a loop over batch planes. For example, Merlin's
+shared-KV placement packs each group's query rows into one plane. The optional
+`--schedule retain_weights` reuses RHS tiles across the rows within a plane
+when the accumulator can hold every live output row tile. Compare it with
+`stream_tiles` using the same capture and timing engine.
+
+For dense 2-D convolution, `--convolution direct` recovers the input windows
+from affine maps or the frontend's static slice-and-concat graph. It keeps
+weight panels in the scratchpad when they fit and issues moves from the image.
+The scheduler handles padding, stride, dilation, and incomplete tiles. It fuses
+a single-use i32 channel bias and signed-byte saturation when their index maps
+and scalar expressions match. Floating-point epilogues follow the host graph.
+Use `--convolution im2col` to measure the packed-matrix alternative on the same
+inputs. The receipt records the path selected for each dispatch.
+
+The mixed entry is separate from the generated tile-to-ISA OOT pass chain. The
+current baseline accepts dispatches with materialized outputs. It supports
+one invocation at a time and uses a fixed scratch arena. The captured
+projection bottleneck and ResNet-50 whole-phase checks in Merlin link this
+artifact together with independent PyTorch expected outputs.
+
+To apply a reusable compiler plan to a PyTorch capture bundle, use the same
+entry point with the bundle and `--plan`:
+
+```sh
+python -m conversion.input_to_matrix.mixed path/to/bundle --plan path/to/plan.json \
+  --design examples/designs/gemmini/spec --out out/gemmini-compiled
+```
+
+Merlin selects the schedule from the current IR. A selected `direct_convolution`
+dispatch consumes the source image, and a selected `retain = "rhs"` dispatch
+loads one weight panel for multiple products with independent output stores.
+The output includes the verified interface, dispatch search, and native object.

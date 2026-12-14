@@ -17,8 +17,13 @@ def _unused_tensor_extension(op):
     )
 
 
-def lower(text, design):
+SCHEDULES = ("stream_tiles", "retain_weights")
+
+
+def lower(text, design, *, schedule="stream_tiles"):
     """Select the dispatch whose live result implements the entire function."""
+    if schedule not in SCHEDULES:
+        raise ValueError(f"unknown raw matmul schedule {schedule!r}")
     module = parse(text)
     module.verify()
     block = entry_function(module).body.block
@@ -65,51 +70,73 @@ def lower(text, design):
         scaled = "scale" in params
         m, k = dot.inputs[0].type.get_shape()[-2:]
         _, n = dot.inputs[1].type.get_shape()[-2:]
-        replacements = {
-            "M_SIZE": m,
-            "N_SIZE": n,
-            "K_SIZE": k,
-            "RESULT_T": "elem_t" if scaled else "acc_t",
-            "BIAS_ARG": "const acc_t bias[N_SIZE], " if with_bias else "",
-            "BIAS_INIT": (
-                "gemmini_config_ld(0);\n"
-                "            gemmini_extended_mvin(&bias[j], 1u << 31, cols, rows);"
-            )
-            if with_bias
-            else "",
-            "ACCUMULATE": "1" if with_bias else "(k != 0)",
-            "READ_FULL": 0 if scaled else 1,
-            "STORE_SCALE": float(params.get("scale", 1)).hex() + "f",
-            "ACTIVATION": "RELU" if params.get("relu") else "NO_ACTIVATION",
-        }
-        source = SOURCE
-        for key in (
-            "BIAS_ARG",
-            "BIAS_INIT",
-            "ACCUMULATE",
-            "READ_FULL",
-            "STORE_SCALE",
-            "ACTIVATION",
-            "RESULT_T",
-            "M_SIZE",
-            "N_SIZE",
-            "K_SIZE",
-        ):
-            source = source.replace("@" + key + "@", str(replacements[key]))
-        source = source.replace("[N_SIZE]", f"[{n}]")
-        if "batch" in params:
-            count = params["batch"]
-            if with_bias or scaled:
-                raise ValueError("batched epilogues need a separate binding")
-            source = source.replace("void run(", "static void run_plane(")
-            source += f"""
-void run(const elem_t a[{count}][{m}][{k}], const elem_t b[{count}][{k}][{n}],
-         acc_t c[{count}][{m}][{n}]) {{
-    for (int batch = 0; batch < {count}; ++batch) run_plane(a[batch], b[batch], c[batch]);
+        if schedule == "retain_weights" and (with_bias or scaled):
+            continue
+        return emit(m, k, n, design, region["mapping"], schedule=schedule, parameters=params)
+    raise ValueError("no complete supported dispatch for the given program")
+
+
+def emit(m, k, n, design, mapping, *, schedule="stream_tiles", parameters=None, symbol="run"):
+    """Emit primitive commands for an already verified matrix mapping and ABI."""
+    if schedule not in SCHEDULES:
+        raise ValueError(f"unknown raw matmul schedule {schedule!r}")
+    params = parameters or {}
+    with_bias, scaled = "bias_argument" in params, "scale" in params
+    if schedule == "retain_weights":
+        if with_bias or scaled:
+            raise ValueError("weight retention requires an unscaled raw product")
+        row = design.software["mappings"][mapping]
+        tile_m, _, _ = row["tile"]
+        capacity = design.memory(row["result_storage"])["rows"]
+        if ((m + tile_m - 1) // tile_m) * tile_m > capacity:
+            raise ValueError("all live output row tiles exceed accumulator capacity")
+    replacements = {
+        "M_SIZE": m,
+        "N_SIZE": n,
+        "K_SIZE": k,
+        "RESULT_T": "elem_t" if scaled else "acc_t",
+        "BIAS_ARG": "const acc_t bias[N_SIZE], " if with_bias else "",
+        "BIAS_INIT": (
+            "gemmini_extended_mvin3(&bias[j], 1u << 31, cols, rows);"
+        )
+        if with_bias
+        else "",
+        "BIAS_CONFIG": "gemmini_extended3_config_ld(0, MVIN_SCALE_IDENTITY, false, 2);" if with_bias else "",
+        "ACCUMULATE": "1" if with_bias else "(k != 0)",
+        "READ_FULL": 0 if scaled else 1,
+        "STORE_SCALE": float(params.get("scale", 1)).hex() + "f",
+        "ACTIVATION": "RELU" if params.get("relu") else "NO_ACTIVATION",
+    }
+    source = RETAIN_WEIGHTS if schedule == "retain_weights" else SOURCE
+    for key in (
+        "BIAS_ARG",
+        "BIAS_INIT",
+        "BIAS_CONFIG",
+        "ACCUMULATE",
+        "READ_FULL",
+        "STORE_SCALE",
+        "ACTIVATION",
+        "RESULT_T",
+        "M_SIZE",
+        "N_SIZE",
+        "K_SIZE",
+    ):
+        source = source.replace("@" + key + "@", str(replacements[key]))
+    source = source.replace("[N_SIZE]", f"[{n}]")
+    if "batch" not in params:
+        return source.replace("void run(", f"void {symbol}(")
+    count = params["batch"]
+    plane = f"{symbol}_plane"
+    source = source.replace("void run(", f"static void {plane}(")
+    output = "elem_t" if scaled else "acc_t"
+    bias_decl = f"const acc_t bias[{n}], " if with_bias else ""
+    bias_arg = "bias, " if with_bias else ""
+    return source + f"""
+void {symbol}(const elem_t a[{count}][{m}][{k}], const elem_t b[{count}][{k}][{n}],
+         {bias_decl}{output} c[{count}][{m}][{n}]) {{
+    for (int batch = 0; batch < {count}; ++batch) {plane}(a[batch], b[batch], {bias_arg}c[batch]);
 }}
 """
-        return source
-    raise ValueError("no complete supported dispatch for the given program")
 
 
 SOURCE = """#include "include/gemmini.h"
@@ -118,6 +145,9 @@ void run(const elem_t a[@M_SIZE@][@K_SIZE@], const elem_t b[@K_SIZE@][@N_SIZE@],
     gemmini_flush(0);
     gemmini_config_ex(WEIGHT_STATIONARY, NO_ACTIVATION, 0);
     gemmini_extended_config_st(@N_SIZE@ * sizeof(@RESULT_T@), @ACTIVATION@, @STORE_SCALE@);
+    gemmini_config_ld(@K_SIZE@);
+    gemmini_extended3_config_ld(@N_SIZE@, MVIN_SCALE_IDENTITY, false, 1);
+    @BIAS_CONFIG@
     for (int i = 0; i < @M_SIZE@; i += DIM) {
         int rows = @M_SIZE@-i < DIM ? @M_SIZE@-i : DIM;
         for (int j = 0; j < @N_SIZE@; j += DIM) {
@@ -125,15 +155,44 @@ void run(const elem_t a[@M_SIZE@][@K_SIZE@], const elem_t b[@K_SIZE@][@N_SIZE@],
             @BIAS_INIT@
             for (int k = 0; k < @K_SIZE@; k += DIM) {
                 int depth = @K_SIZE@-k < DIM ? @K_SIZE@-k : DIM;
-                gemmini_config_ld(@K_SIZE@);
                 gemmini_extended_mvin(&a[i][k], 0, depth, rows);
-                gemmini_config_ld(@N_SIZE@);
-                gemmini_extended_mvin(&b[k][j], DIM, cols, depth);
+                gemmini_extended_mvin2(&b[k][j], DIM, cols, depth);
                 uint32_t dst = (1u << 31) | ((uint32_t)@ACCUMULATE@ << 30);
                 gemmini_extended_preload(DIM, dst, cols, depth, cols, rows);
                 gemmini_extended_compute_preloaded(0, GARBAGE_ADDR, depth, rows, DIM, DIM);
             }
             gemmini_extended_mvout(&c[i][j], (1u << 31) | ((uint32_t)@READ_FULL@ << 29), cols, rows);
+        }
+    }
+    gemmini_fence();
+}
+"""
+
+
+RETAIN_WEIGHTS = """#include "include/gemmini.h"
+_Static_assert(DIM == 16 && sizeof(elem_t) == 1 && sizeof(acc_t) == 4, "incompatible accelerator");
+void run(const elem_t a[@M_SIZE@][@K_SIZE@], const elem_t b[@K_SIZE@][@N_SIZE@], acc_t c[@M_SIZE@][@N_SIZE@]) {
+    gemmini_flush(0);
+    gemmini_config_ex(WEIGHT_STATIONARY, NO_ACTIVATION, 0);
+    gemmini_extended_config_st(@N_SIZE@ * sizeof(acc_t), NO_ACTIVATION, 1.f);
+    for (int j = 0; j < @N_SIZE@; j += DIM) {
+        int cols = @N_SIZE@-j < DIM ? @N_SIZE@-j : DIM;
+        for (int k = 0; k < @K_SIZE@; k += DIM) {
+            int depth = @K_SIZE@-k < DIM ? @K_SIZE@-k : DIM;
+            gemmini_config_ld(@N_SIZE@);
+            gemmini_extended_mvin(&b[k][j], DIM, cols, depth);
+            gemmini_config_ld(@K_SIZE@);
+            for (int i = 0; i < @M_SIZE@; i += DIM) {
+                int rows = @M_SIZE@-i < DIM ? @M_SIZE@-i : DIM;
+                gemmini_extended_mvin(&a[i][k], 0, depth, rows);
+                uint32_t dst = (1u << 31) | ((uint32_t)(k != 0) << 30) | i;
+                gemmini_extended_preload(DIM, dst, cols, depth, cols, rows);
+                gemmini_extended_compute_preloaded(0, GARBAGE_ADDR, depth, rows, DIM, DIM);
+            }
+        }
+        for (int i = 0; i < @M_SIZE@; i += DIM) {
+            int rows = @M_SIZE@-i < DIM ? @M_SIZE@-i : DIM;
+            gemmini_extended_mvout(&c[i][j], (1u << 31) | (1u << 29) | i, cols, rows);
         }
     }
     gemmini_fence();
@@ -151,7 +210,8 @@ if __name__ == "__main__":
     parser.add_argument("program", type=Path)
     parser.add_argument("--spec", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument("--schedule", choices=SCHEDULES, default=SCHEDULES[0])
     args = parser.parse_args()
-    source = lower(args.program.read_text(), load_design(args.spec))
+    source = lower(args.program.read_text(), load_design(args.spec), schedule=args.schedule)
     with args.out.open("x") as destination:
         destination.write(source)
