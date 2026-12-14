@@ -16,10 +16,7 @@ from merlin.contracts import load_design
 from merlin.contracts.isa.policy import forbidden, refuse
 from merlin.contracts.numerics.arithmetic import bounded_signed_dot
 from merlin.infra.processes import run
-from merlin.runtime.abi import signature
-from merlin.runtime.artifact import _check_signature, llvm_tool
-from merlin.runtime.host_calls import bufferize, replace_with_call
-from merlin.runtime.static import HOST_TEMPORARY_ALIGNMENT
+from merlin.runtime.host_calls import compile_host_graph, replace_with_call
 from merlin.runtime.toolchain import Tools
 
 
@@ -78,7 +75,6 @@ def compile_mixed(source, design_path, destination, *, schedule="stream_tiles", 
     source_text = source.read_text()
     if convolution not in ("im2col", "direct", "direct_overlap"):
         raise ValueError(f"unknown convolution schedule {convolution!r}")
-    parameters = signature(source_text)
     module = ir.parse(source_text)
     module.verify()
     census = interface.verify(module, [design])
@@ -160,34 +156,14 @@ def compile_mixed(source, design_path, destination, *, schedule="stream_tiles", 
     for dispatch in fused_dispatches:
         Rewriter.erase_op(dispatch)
     eliminate_dead(ir.entry_function(module))
-    final, scratch = bufferize(module, destination / "host.mlir", destination, timeout=timeout)
-    llvm, host = destination / "host.ll", destination / "host.o"
-    run([llvm_tool("mlir-translate"), "--mlir-to-llvmir", final, "-o", llvm], timeout=timeout)
-    _check_signature(llvm.read_text().replace("@forward_with_scratch(", "@forward("), len(parameters) + bool(scratch))
-    run([llvm_tool("llc"), "-O2", "-mtriple=riscv64-unknown-elf", "-mattr=+m,+a,+f,+d,+c",
-         "-target-abi=lp64d", "-code-model=medium", "-filetype=obj", llvm, "-o", host], timeout=timeout)
-
+    host, scratch = compile_host_graph(module, destination, tools, timeout=timeout)
     include = tools.chipyard / "generators/gemmini/software/gemmini-rocc-tests"
     dispatches_source = destination / "dispatches.c"
     dispatches_source.write_text("\n".join(routines.values()))
-    sources = [dispatches_source]
-    if scratch:
-        wrapper = destination / "workspace.c"
-        declarations = [f"void *arg{i}" for i in range(len(parameters))]
-        arguments = [f"arg{i}" for i in range(len(parameters))]
-        wrapper.write_text(f"static _Alignas({HOST_TEMPORARY_ALIGNMENT}) unsigned char scratch[{scratch}];\n"
-                           f"extern void forward_with_scratch({', '.join([*declarations, 'void *scratch'])});\n"
-                           f"void forward({', '.join(declarations)}) {{\n"
-                           f"    forward_with_scratch({', '.join([*arguments, 'scratch'])});\n"
-                           "}\n")
-        sources.append(wrapper)
-    objects = [host]
-    for file in sources:
-        obj = file.with_suffix(".o")
-        run([tools.cc, *tools.cflags, f"-I{include}", "-c", file, "-o", obj], timeout=timeout)
-        objects.append(obj)
+    device = dispatches_source.with_suffix(".o")
+    run([tools.cc, *tools.cflags, f"-I{include}", "-c", dispatches_source, "-o", device], timeout=timeout)
     artifact = destination / "forward.o"
-    run([tools.cc, "-nostdlib", "-r", *objects, "-o", artifact], timeout=timeout)
+    run([tools.cc, "-nostdlib", "-r", host, device, "-o", artifact], timeout=timeout)
     record = {"schema": "gemmini.mixed_native.v1", "abi": "merlin.c", "artifact": artifact.name,
               "artifact_sha256": sha256_file(artifact), "input_sha256": sha256_file(source),
               "design_sha256": design.sha256, "schedule": schedule, "convolution": convolution, "dispatches": dispatches,
