@@ -67,11 +67,15 @@ def lower(dispatch, design, symbol):
     output = "elem_t" if scaled else "acc_t"
     names = [f"a{i}" for i in range(count)]
     outs = [f"c{i}" for i in range(count)]
-    args = [*(f"const elem_t *{name}" for name in names), "const elem_t *weight",
+    if any(arg not in block.args for arg in [*left, rhs]) or set(block.args) != {*left, rhs}:
+        raise ValueError("shared projections require only external product operands")
+    inputs_by_index = dict(zip(left, names, strict=True)) | {rhs: "weight"}
+    args = [*(f"const elem_t *{inputs_by_index[arg]}" for arg in block.args),
             *(f"{output} *{name}" for name in outs)]
-    arguments = [dispatch.operands[arg.index] for arg in [*left, rhs]]
+    arguments = list(dispatch.operands)
     return arguments, SOURCE.format(symbol=symbol, args=", ".join(args), dim=dim, count=count, m=m, k=k, n=n,
-                                    inputs=", ".join(names), outputs=", ".join(outs), output=output,
+                                    inputs=", ".join(inputs_by_index[arg] for arg in left),
+                                    outputs=", ".join(outs), output=output,
                                     activation=activation, gain=gain.hex(), full=int(not scaled))
 
 

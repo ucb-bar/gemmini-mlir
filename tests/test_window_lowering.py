@@ -2,20 +2,23 @@
 
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 torch = pytest.importorskip("torch")
 m2m = pytest.importorskip("m2m")
 pytest.importorskip("merlin.compiler.pipeline")
 
-from conversion.input_to_matrix import window
+from conversion.input_to_matrix import shared, window
 from merlin.common.paths import repo_root
 from merlin.compiler import interface
+from merlin.compiler.discovery.convolution_window import match
 from merlin.compiler.frontend import ir
 from merlin.compiler.frontend.prepare import FrontendProgram
 from merlin.compiler.pipeline import lower_prepared
 from merlin.contracts import load_design
 from merlin.oot.grading.families import conv_program
+from merlin.verification import reference
 
 FUSION = {"schema": "merlin.plan", "placement": {"automatic": {
     "fusion": {"prefer": ["direct_convolution", "retain"]},
@@ -46,9 +49,10 @@ def test_match_preserves_window_geometry_and_observable_results(batch, kernel, p
     if not spec.is_dir():
         pytest.skip("requires a local Merlin design checkout")
     model = QuantizedConv(padding, stride, return_accumulator).eval()
-    image = torch.zeros((batch, 19, 23, 18), dtype=torch.int8)
-    weights = torch.zeros((kernel, kernel, 18, 35), dtype=torch.int8)
-    bias = torch.zeros((35,), dtype=torch.int32)
+    rng = torch.Generator().manual_seed(17)
+    image = torch.randint(-8, 8, (batch, 19, 23, 18), dtype=torch.int8, generator=rng)
+    weights = torch.randint(-8, 8, (kernel, kernel, 18, 35), dtype=torch.int8, generator=rng)
+    bias = torch.randint(-16, 16, (35,), dtype=torch.int32, generator=rng)
     captured = m2m.convert(model, (image, weights, bias))
     program = FrontendProgram.from_prepared_ir("forward", captured.mlir_text)
     lowered = lower_prepared(program, [load_design(spec)], FUSION)
@@ -63,7 +67,14 @@ def test_match_preserves_window_geometry_and_observable_results(batch, kernel, p
     assert conv.window.padding == (padding,) * 4
     assert conv.window.stride == (stride, stride)
     assert conv.filters == bias.shape[0]
-    assert (window.epilogue(conv, dispatch) is None) == return_accumulator
+    _, commit, _ = dispatch.regions[0].block.ops
+    assert ("scale" in commit.attributes) == (not return_accumulator)
+    assert len(dispatch.operands) == (2 if return_accumulator else 3)
+    result = reference.evaluate(module, [value.numpy() for value in (image, weights, bias)])
+    expected = model(image, weights, bias)
+    expected = expected if isinstance(expected, tuple) else (expected,)
+    for actual, golden in zip(result, expected, strict=True):
+        np.testing.assert_array_equal(actual, golden.numpy())
 
 
 def test_packed_windows_require_tap_order_to_match_weight_layout():
@@ -83,12 +94,16 @@ def test_packed_windows_require_tap_order_to_match_weight_layout():
     assert conv.window.padding == (1, 1, 1, 1)
     assert not conv.transpose_output
 
-    concat = dispatch.operands[0].owner
+    assert interface.op_name(dispatch.regions[0].block.first_op) == interface.CONV2D
+    assert all(len(value.type.get_shape()) == 4 for value in dispatch.operands)
+
+    original = ir.parse(prepared)
+    product, = [op for op in original.walk() if ir.integer_contraction(op)]
+    lhs, rhs = product.inputs
+    concat = lhs.owner
     first, second, *taps = concat.operands
     concat.operands = [second, first, *taps]
-    assert window.match(dispatch) is None
-    with pytest.raises(interface.InterfaceError, match="verified raw convolution window"):
-        interface.verify(module, [design])
+    assert match(lhs, rhs, product.results[0]) is None
 
 
 @pytest.mark.parametrize("same_weight,same_scale,expected", [(True, True, 1), (False, True, 2), (True, False, 2)])
@@ -107,3 +122,7 @@ def test_scaled_projection_fusion_uses_ssa_identity_and_readout(same_weight, sam
     module = ir.parse(compiled.text)
     assert interface.verify(module, [design])["dispatches"] == {"gemmini": expected}
     assert ("retain" in compiled.text) == (expected == 1)
+    if expected == 1:
+        dispatch, = (op for op in module.walk() if interface.op_name(op) == interface.DISPATCH)
+        arguments, _ = shared.lower(dispatch, design, "projection")
+        assert tuple(arguments) == tuple(dispatch.operands)

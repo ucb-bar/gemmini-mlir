@@ -1,6 +1,7 @@
 """Compile a static mixed Merlin interface with counted Gemmini dispatches."""
 
 from argparse import ArgumentParser
+from math import prod
 from pathlib import Path
 
 from xdsl.dialects import builtin
@@ -45,7 +46,10 @@ def _product(dispatch, design):
     if dispatch.attributes["unit"].data != design.name or mapping != "matmul":
         raise ValueError("the native matrix lowering requires the selected Gemmini mapping")
     block = dispatch.regions[0].block
-    if tuple(map(interface.op_name, block.ops)) != (interface.MATMUL, interface.COMMIT, interface.YIELD):
+    if tuple(map(interface.op_name, block.ops)) not in (
+        (interface.MATMUL, interface.COMMIT, interface.YIELD),
+        (interface.CONV2D, interface.COMMIT, interface.YIELD),
+    ):
         raise ValueError("the native matrix lowering requires one product and one commit")
     product, commit, end = block.ops
     if (tuple(product.operands) != tuple(block.args) or tuple(commit.operands) != tuple(product.results)
@@ -119,23 +123,29 @@ def compile_mixed(source, design_path, destination, *, schedule="stream_tiles", 
             if "MVIN3" not in commands:
                 raise ValueError("the Gemmini ISA does not declare the bias load channel")
             refuse(policy, ("MVIN3",), "the Gemmini bias preload")
-        lhs, rhs = (arg.type.get_shape() for arg in op.operands[:2])
-        if len(lhs) not in (2, 3) or min(*lhs, *rhs) < 1 or not bounded_signed_dot(design, mapping_name, lhs[-1]):
-            raise ValueError("a raw mixed dispatch requires a bounded rank-two or rank-three signed product")
-        m, k, n = shape = (*lhs[-2:], rhs[-1])
-        if len(lhs) == 3:
-            params["batch"] = lhs[0]
         direct = getattr(op.attributes.get("schedule"), "data", None) == "direct_convolution"
-        conv = window.match(op) if (direct or convolution != "im2col") and not params else None
+        conv = window.match(op) if direct or (convolution != "im2col" and not params) else None
         if direct and conv is None:
             raise ValueError("selected direct convolution has no exact window lowering")
         path = "matmul"
         if conv is not None:
-            fused = window.epilogue(conv, op)
+            m = conv.window.input_shape[0] * prod(conv.window.output_spatial)
+            k = prod(conv.window.kernel) * conv.window.input_shape[-1]
+            n = conv.filters
+            if conv.transpose_output:
+                m, n = n, m
             arguments = window.operands(conv, op, operand_transposes)
+            narrowed = "bias_argument" in params and params.get("scale") == 1.0 and "relu" not in params
+            if params and not narrowed:
+                raise ValueError("unsupported direct convolution epilogue")
+            # Saved flattened interfaces can still use the old late epilogue route.
+            legacy = interface.op_name(op.regions[0].block.first_op) != interface.CONV2D
+            fused = window.epilogue(conv, op) if legacy and not params else None
             routines[symbol] = direct_conv.emit(conv, design, mapping_name, symbol, drain=convolution != "direct_overlap",
-                                                fused=fused is not None)
-            if fused is not None:
+                                                fused=narrowed or fused is not None)
+            if narrowed:
+                replace_with_call(module, op, symbol, arguments=[*arguments, op.operands[2]])
+            elif fused is not None:
                 replace_with_call(module, fused.root, symbol, arguments=[*arguments, fused.bias])
                 fused_dispatches.append(op)
                 params.update(bias_argument=2, scale=1.0)
@@ -146,9 +156,15 @@ def compile_mixed(source, design_path, destination, *, schedule="stream_tiles", 
                 replace_with_call(module, op, symbol, arguments=arguments)
             path = "direct_overlap" if convolution == "direct_overlap" else "direct"
         else:
+            lhs, rhs = (arg.type.get_shape() for arg in op.operands[:2])
+            if len(lhs) not in (2, 3) or min(*lhs, *rhs) < 1 or not bounded_signed_dot(design, mapping_name, lhs[-1]):
+                raise ValueError("a raw mixed dispatch requires a bounded rank-two or rank-three signed product")
+            m, k, n = (*lhs[-2:], rhs[-1])
+            if len(lhs) == 3:
+                params["batch"] = lhs[0]
             routines[symbol] = emit(m, k, n, design, mapping_name, schedule=schedule, parameters=params, symbol=symbol)
             replace_with_call(module, op, symbol)
-        dispatches.append({"symbol": symbol, "shape_mkn": shape, "path": path, **params, "sites": sites})
+        dispatches.append({"symbol": symbol, "shape_mkn": (m, k, n), "path": path, **params, "sites": sites})
     if not dispatches:
         raise ValueError("the mixed native compiler requires at least one physical dispatch")
 
