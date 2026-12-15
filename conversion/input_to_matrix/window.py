@@ -11,6 +11,10 @@ from merlin.compiler.interface.window import decode
 
 
 def match(dispatch):
+    if "body" in dispatch.attributes:
+        from merlin.compiler.interface import structured
+
+        return structured.window(dispatch) if "window" in dispatch.attributes else None
     if len(dispatch.operands) in (2, 3) and len(dispatch.results) == 1:
         compute = dispatch.regions[0].block.first_op
         if op_name(compute) == CONV2D:

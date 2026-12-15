@@ -40,11 +40,7 @@ def supports_region(region):
             params.keys() & {"batch", "bias_argument"})
 
 
-def _product(dispatch, design):
-    """Admit a single product with an exact, synchronous readout."""
-    mapping = dispatch.attributes["mapping"].data
-    if dispatch.attributes["unit"].data != design.name or mapping != "matmul":
-        raise ValueError("the native matrix lowering requires the selected Gemmini mapping")
+def _legacy_product(dispatch):
     block = dispatch.regions[0].block
     if tuple(map(interface.op_name, block.ops)) not in (
         (interface.MATMUL, interface.COMMIT, interface.YIELD),
@@ -53,24 +49,49 @@ def _product(dispatch, design):
         raise ValueError("the native matrix lowering requires one product and one commit")
     product, commit, end = block.ops
     if (tuple(product.operands) != tuple(block.args) or tuple(commit.operands) != tuple(product.results)
-            or tuple(end.operands) != tuple(commit.results)
-            or tuple(dispatch.attributes["resident_results"].get_values())):
+            or tuple(end.operands) != tuple(commit.results)):
         raise ValueError("the native matrix lowering requires materialized operands and results in ABI order")
     params = {}
     if len(product.operands) == 3:
         params["bias_argument"] = 2
     if scale := commit.attributes.get("scale"):
-        params["scale"] = shared.readout_gain(scale)
+        params["scale"] = scale.value.data
     if any(name.data == "relu" for name in commit.attributes["epilogue"]):
+        params["relu"] = True
+    return params
+
+
+def _product(dispatch, design):
+    """Admit a single product with an exact, synchronous readout."""
+    mapping = dispatch.attributes["mapping"].data
+    if dispatch.attributes["unit"].data != design.name or mapping != "matmul":
+        raise ValueError("the native matrix lowering requires the selected Gemmini mapping")
+    if tuple(dispatch.attributes["resident_results"].get_values()):
+        raise ValueError("the native matrix lowering requires materialized results")
+    arguments = dispatch.operands
+    if "body" not in dispatch.attributes:
+        params = _legacy_product(dispatch)
+    elif "window" in dispatch.attributes:
+        params = {}
+    else:
+        from merlin.compiler.interface import structured
+
+        product, = structured.projections(dispatch)
+        arguments = tuple(dispatch.operands[i] for i in product.operands)
+        params = {"scale": product.scale}
+        if product.relu:
+            params["relu"] = True
+    if "scale" in params:
+        shared.check_gain(params["scale"])
+    if "relu" in params:
         if "scale" not in params or params["scale"] < 0:
             raise ValueError("Gemmini can move ReLU across a scaled readout only with a nonnegative scale")
-        params["relu"] = True
     bindings = design.software["readout_bindings"][mapping]
     exit_binding = bindings["scaled" if "scale" in params else "raw"]
     if ("bias_argument" in params and not any("bias_preload" in row for row in bindings.values())
             or "relu" in params and "relu_after_narrow" not in exit_binding):
         raise ValueError("the design has no matching Gemmini bias or activation binding")
-    return mapping, params
+    return mapping, params, arguments
 
 
 def compile_mixed(source, design_path, destination, *, schedule="stream_tiles", convolution="im2col", timeout=300):
@@ -118,7 +139,7 @@ def compile_mixed(source, design_path, destination, *, schedule="stream_tiles", 
             replace_with_call(module, op, symbol, arguments=arguments)
             dispatches.append({"symbol": symbol, "path": "shared_rhs", "sites": sites})
             continue
-        mapping_name, params = _product(op, design)
+        mapping_name, params, arguments = _product(op, design)
         if "bias_argument" in params:
             if "MVIN3" not in commands:
                 raise ValueError("the Gemmini ISA does not declare the bias load channel")
@@ -139,7 +160,7 @@ def compile_mixed(source, design_path, destination, *, schedule="stream_tiles", 
             if params and not narrowed:
                 raise ValueError("unsupported direct convolution epilogue")
             # Saved flattened interfaces can still use the old late epilogue route.
-            legacy = interface.op_name(op.regions[0].block.first_op) != interface.CONV2D
+            legacy = "body" not in op.attributes and interface.op_name(op.regions[0].block.first_op) != interface.CONV2D
             fused = window.epilogue(conv, op) if legacy and not params else None
             routines[symbol] = direct_conv.emit(conv, design, mapping_name, symbol, drain=convolution != "direct_overlap",
                                                 fused=narrowed or fused is not None)
@@ -156,14 +177,14 @@ def compile_mixed(source, design_path, destination, *, schedule="stream_tiles", 
                 replace_with_call(module, op, symbol, arguments=arguments)
             path = "direct_overlap" if convolution == "direct_overlap" else "direct"
         else:
-            lhs, rhs = (arg.type.get_shape() for arg in op.operands[:2])
+            lhs, rhs = (arg.type.get_shape() for arg in arguments[:2])
             if len(lhs) not in (2, 3) or min(*lhs, *rhs) < 1 or not bounded_signed_dot(design, mapping_name, lhs[-1]):
                 raise ValueError("a raw mixed dispatch requires a bounded rank-two or rank-three signed product")
             m, k, n = (*lhs[-2:], rhs[-1])
             if len(lhs) == 3:
                 params["batch"] = lhs[0]
             routines[symbol] = emit(m, k, n, design, mapping_name, schedule=schedule, parameters=params, symbol=symbol)
-            replace_with_call(module, op, symbol)
+            replace_with_call(module, op, symbol, arguments=arguments)
         dispatches.append({"symbol": symbol, "shape_mkn": (m, k, n), "path": path, **params, "sites": sites})
     if not dispatches:
         raise ValueError("the mixed native compiler requires at least one physical dispatch")
@@ -188,7 +209,7 @@ def compile_mixed(source, design_path, destination, *, schedule="stream_tiles", 
     return record
 
 
-def compile_bundle(bundle, design_path, destination, plan, *, schedule="stream_tiles"):
+def compile_bundle(bundle, design_path, destination, plan, *, schedule="stream_tiles", structured_dispatches=False):
     """Apply one checked compiler plan to a PyTorch capture and emit RV64 objects."""
     from merlin.compiler.pipeline import load_plan, lower, write
     from merlin.oot.repository.hooks import production_plan_problem
@@ -196,8 +217,9 @@ def compile_bundle(bundle, design_path, destination, plan, *, schedule="stream_t
     resolved = load_plan(plan)
     if problem := production_plan_problem(resolved):
         raise ValueError(problem)
+    options = {"structured": True} if structured_dispatches else {}
     programs = lower(bundle, [load_design(design_path)], resolved, keep_stages=True,
-                     supports_region=supports_region)
+                     supports_region=supports_region, **options)
     destination.mkdir(parents=True, exist_ok=False)
     write(programs, destination, resolved)
     for program in programs:
@@ -212,12 +234,17 @@ def main():
     parser.add_argument("--design", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--schedule", choices=SCHEDULES, default=SCHEDULES[0])
+    parser.add_argument("--structured-dispatches", action="store_true",
+                        help="emit standard MLIR dispatch bodies when compiling a bundle with --plan")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--plan", type=Path, help="compile a capture bundle with a reusable Merlin plan")
     mode.add_argument("--convolution", choices=("im2col", "direct", "direct_overlap"), default="im2col")
     args = parser.parse_args()
+    if args.structured_dispatches and args.plan is None:
+        parser.error("--structured-dispatches requires --plan")
     if args.plan is not None:
-        compile_bundle(args.input, args.design, args.out, args.plan, schedule=args.schedule)
+        compile_bundle(args.input, args.design, args.out, args.plan, schedule=args.schedule,
+                       structured_dispatches=args.structured_dispatches)
     else:
         compile_mixed(args.input, args.design, args.out, schedule=args.schedule, convolution=args.convolution)
 

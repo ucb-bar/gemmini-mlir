@@ -18,6 +18,7 @@ from merlin.compiler.frontend.prepare import FrontendProgram
 from merlin.compiler.pipeline import lower_prepared
 from merlin.contracts import load_design
 from merlin.oot.grading.families import conv_program
+from merlin.oot.repository.dispatch_checks import requirements
 from merlin.verification import reference
 
 FUSION = {"schema": "merlin.plan", "placement": {"automatic": {
@@ -118,11 +119,21 @@ def test_scaled_projection_fusion_uses_ssa_identity_and_readout(same_weight, sam
     design = load_design(repo_root() / "examples/designs/gemmini/spec")
     args = tuple(torch.ones((16, 16), dtype=torch.int8) for _ in range(4))
     program = FrontendProgram.from_prepared_ir("forward", m2m.convert(Projections(), args).mlir_text)
-    compiled = lower_prepared(program, [design], FUSION)
+    legacy = lower_prepared(program, [design], FUSION)
+    compiled = lower_prepared(program, [design], FUSION, structured=True)
     module = ir.parse(compiled.text)
     assert interface.verify(module, [design])["dispatches"] == {"gemmini": expected}
+    assert "merlin_iface.commit" not in compiled.text
     assert ("retain" in compiled.text) == (expected == 1)
+    old_contracts, new_contracts = {}, {}
+    assert requirements(legacy.text, contracts=old_contracts) == requirements(compiled.text, contracts=new_contracts)
+    assert old_contracts == new_contracts
+    results = reference.evaluate(module, [arg.numpy() for arg in args])
+    for actual, golden in zip(results, Projections()(*args), strict=True):
+        np.testing.assert_array_equal(actual, golden.numpy())
     if expected == 1:
         dispatch, = (op for op in module.walk() if interface.op_name(op) == interface.DISPATCH)
-        arguments, _ = shared.lower(dispatch, design, "projection")
+        old_dispatch, = (op for op in ir.parse(legacy.text).walk() if interface.op_name(op) == interface.DISPATCH)
+        arguments, source = shared.lower(dispatch, design, "projection")
         assert tuple(arguments) == tuple(dispatch.operands)
+        assert source == shared.lower(old_dispatch, design, "projection")[1]

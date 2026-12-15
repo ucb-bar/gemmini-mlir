@@ -6,14 +6,13 @@ from merlin.compiler import interface
 from merlin.contracts.numerics.arithmetic import bounded_signed_dot
 
 
-def readout_gain(scale):
-    value = scale.value.data
+def check_gain(value):
     if not math.isfinite(value) or abs(value) * 2**31 > float.fromhex("0x1.fffffep127"):
         raise ValueError("the scaled Gemmini readout requires a finite binary32 product")
     return value
 
 
-def lower(dispatch, design, symbol):
+def _legacy_products(dispatch):
     block = dispatch.regions[0].block
     steps = list(block.ops)
     products, commits = steps[:-1:2], steps[1:-1:2]
@@ -34,6 +33,29 @@ def lower(dispatch, design, symbol):
                 or commit.attributes["epilogue"] != epilogue):
             raise ValueError("shared projections need the same RHS and exact readout")
         left.append(product.operands[0])
+    if [value.data for value in epilogue] not in ([], ["scale"], ["relu", "scale"]):
+        raise ValueError("shared projection does not support this epilogue")
+    return left, rhs, scale.value.data if scale is not None else None, len(epilogue) == 2
+
+
+def _structured_products(dispatch):
+    from merlin.compiler.interface import structured
+
+    block = dispatch.regions[0].block
+    products = structured.projections(dispatch)
+    first = products[0]
+    if any(product.scale != first.scale or product.relu != first.relu for product in products):
+        raise ValueError("shared projections need the same exact readout")
+    left = [block.args[product.operands[0]] for product in products]
+    return left, block.args[first.operands[1]], first.scale, first.relu
+
+
+def lower(dispatch, design, symbol):
+    block = dispatch.regions[0].block
+    products = _structured_products if "body" in dispatch.attributes else _legacy_products
+    left, rhs, scale, relu = products(dispatch)
+    if len(left[0].type.get_shape()) != 2:
+        raise ValueError("shared projection requires rank-two products")
     m, k = left[0].type.get_shape()
     _, n = rhs.type.get_shape()
     count = len(left)
@@ -52,13 +74,11 @@ def lower(dispatch, design, symbol):
         raise ValueError("shared projection exceeds accumulator capacity")
     scaled = scale is not None
     activation = "NO_ACTIVATION"
-    if epilogue.data and [value.data for value in epilogue] not in (["scale"], ["relu", "scale"]):
-        raise ValueError("shared projection does not support this epilogue")
     if scaled:
-        gain = readout_gain(scale)
+        gain = check_gain(scale)
         if "scaled" not in bindings:
             raise ValueError("shared projection requires the spec's scaled readout")
-        if len(epilogue) == 2:
+        if relu:
             if gain < 0 or "relu_after_narrow" not in bindings["scaled"]:
                 raise ValueError("shared projection ReLU cannot commute with this readout")
             activation = "RELU"
@@ -67,7 +87,7 @@ def lower(dispatch, design, symbol):
     output = "elem_t" if scaled else "acc_t"
     names = [f"a{i}" for i in range(count)]
     outs = [f"c{i}" for i in range(count)]
-    if any(arg not in block.args for arg in [*left, rhs]) or set(block.args) != {*left, rhs}:
+    if set(block.args) != {*left, rhs}:
         raise ValueError("shared projections require only external product operands")
     inputs_by_index = dict(zip(left, names, strict=True)) | {rhs: "weight"}
     args = [*(f"const elem_t *{inputs_by_index[arg]}" for arg in block.args),

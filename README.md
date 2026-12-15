@@ -87,3 +87,6 @@ Merlin selects the schedule from the current IR. A selected `direct_convolution`
 dispatch consumes the source image, and a selected `retain = "rhs"` dispatch
 loads one weight panel for multiple products with independent output stores.
 The output includes the verified interface, dispatch search, and native object.
+Add `--structured-dispatches` with `--plan` to use standard MLIR bodies for
+direct signed INT8 convolution and scaled signed INT8 projections. The mixed
+compiler validates both body formats and uses the same native schedules.
