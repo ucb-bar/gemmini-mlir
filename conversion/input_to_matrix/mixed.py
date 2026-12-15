@@ -231,7 +231,7 @@ def compile_mixed(source, design_path, destination, *, schedule="stream_tiles", 
 
 
 def compile_bundle(bundle, design_path, destination, plan, *, schedule="stream_tiles", structured_dispatches=False,
-                   outlined_dispatches=False):
+                   outlined_dispatches=None):
     """Apply one checked compiler plan to a PyTorch capture and emit RV64 objects."""
     from merlin.compiler.pipeline import load_plan, lower, write
     from merlin.oot.repository.hooks import production_plan_problem
@@ -239,11 +239,8 @@ def compile_bundle(bundle, design_path, destination, plan, *, schedule="stream_t
     resolved = load_plan(plan)
     if problem := production_plan_problem(resolved):
         raise ValueError(problem)
-    options = {"structured": True} if structured_dispatches else {}
-    if outlined_dispatches:
-        options["outlined"] = True
     programs = lower(bundle, [load_design(design_path)], resolved, keep_stages=True,
-                     supports_region=supports_region, **options)
+                     supports_region=supports_region, structured=structured_dispatches, outlined=outlined_dispatches)
     destination.mkdir(parents=True, exist_ok=False)
     write(programs, destination, resolved)
     for program in programs:
@@ -261,13 +258,15 @@ def main():
     boundary = parser.add_mutually_exclusive_group()
     boundary.add_argument("--structured-dispatches", action="store_true",
                           help="emit standard MLIR dispatch bodies when compiling a bundle with --plan")
-    boundary.add_argument("--outlined-dispatches", action="store_true",
-                          help="use placed standard MLIR functions when compiling a bundle with --plan")
+    boundary.add_argument("--outlined-dispatches", dest="outlined_dispatches", action="store_true", default=None,
+                          help="use placed standard MLIR functions (the default with --plan)")
+    boundary.add_argument("--legacy-dispatches", dest="outlined_dispatches", action="store_false",
+                          help="replay the historical dispatch format with --plan")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--plan", type=Path, help="compile a capture bundle with a reusable Merlin plan")
     mode.add_argument("--convolution", choices=("im2col", "direct", "direct_overlap"), default="im2col")
     args = parser.parse_args()
-    if (args.structured_dispatches or args.outlined_dispatches) and args.plan is None:
+    if (args.structured_dispatches or args.outlined_dispatches is not None) and args.plan is None:
         parser.error("select a dispatch format with --plan")
     if args.plan is not None:
         compile_bundle(args.input, args.design, args.out, args.plan, schedule=args.schedule,

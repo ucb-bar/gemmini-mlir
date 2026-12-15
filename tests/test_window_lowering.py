@@ -57,8 +57,8 @@ def test_match_preserves_window_geometry_and_observable_results(batch, kernel, p
     bias = torch.randint(-16, 16, (35,), dtype=torch.int32, generator=rng)
     captured = m2m.convert(model, (image, weights, bias))
     program = FrontendProgram.from_prepared_ir("forward", captured.mlir_text)
-    lowered = lower_prepared(program, [load_design(spec)], FUSION)
-    outlined = lower_prepared(program, [load_design(spec)], FUSION, outlined=True)
+    lowered = lower_prepared(program, [load_design(spec)], FUSION, outlined=False)
+    outlined = lower_prepared(program, [load_design(spec)], FUSION)
     module = ir.parse(lowered.text)
 
     dispatch, = (op for op in module.walk() if interface.op_name(op) == interface.DISPATCH)
@@ -97,7 +97,7 @@ def test_packed_windows_require_tap_order_to_match_weight_layout():
     prepared = conv_program({"c": 18, "f": 35, "kernel": 3, "stride": 2, "h": 19, "w": 23})
     program = FrontendProgram.from_prepared_ir("forward", prepared)
     design = load_design(spec)
-    module = ir.parse(lower_prepared(program, [design], FUSION).text)
+    module = ir.parse(lower_prepared(program, [design], FUSION, outlined=False).text)
 
     dispatch, = (op for op in module.walk() if interface.op_name(op) == interface.DISPATCH)
     conv = window.match(dispatch)
@@ -131,7 +131,7 @@ def test_scaled_projection_fusion_uses_ssa_identity_and_readout(same_weight, sam
     design = load_design(repo_root() / "examples/designs/gemmini/spec")
     args = tuple(torch.ones((16, 16), dtype=torch.int8) for _ in range(4))
     program = FrontendProgram.from_prepared_ir("forward", m2m.convert(Projections(), args).mlir_text)
-    legacy = lower_prepared(program, [design], FUSION)
+    legacy = lower_prepared(program, [design], FUSION, outlined=False)
     compiled = lower_prepared(program, [design], FUSION, structured=True)
     module = ir.parse(compiled.text)
     assert interface.verify(module, [design])["dispatches"] == {"gemmini": expected}

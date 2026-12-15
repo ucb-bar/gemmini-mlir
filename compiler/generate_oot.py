@@ -9,7 +9,7 @@ from merlin.contracts.dialects.virtual import virtual_tile_signatures
 from merlin.oot.repository.scaffold import create
 
 
-def generate(design_path, destination, *, placed=False):
+def generate(design_path, destination, *, placed=True):
     design = load_design(design_path)
     signature = virtual_tile_signatures(design).get("matmul")
     if (design.name != "gemmini" or signature is None or signature.mnk != (16, 16, 16)
@@ -71,9 +71,11 @@ def main():
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--design", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--outlined-dispatches", action="store_true")
+    boundary = parser.add_mutually_exclusive_group()
+    boundary.add_argument("--outlined-dispatches", dest="placed", action="store_true", default=True)
+    boundary.add_argument("--legacy-dispatches", dest="placed", action="store_false")
     args = parser.parse_args()
-    print(generate(args.design, args.out, placed=args.outlined_dispatches))
+    print(generate(args.design, args.out, placed=args.placed))
 
 
 if __name__ == "__main__":

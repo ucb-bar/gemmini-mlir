@@ -15,6 +15,7 @@ from merlin.common.digest import sha256_file
 from merlin.compiler.frontend import ir
 from merlin.compiler.interface.materialize import stamp
 from merlin.compiler.interface.tiles import reuse_options, select_reuse, tile_op, tile_program
+from merlin.compiler.placement.outlined import adapt_tile_panel
 from merlin.contracts import load_design
 from merlin.oot.grading.probe import compile
 
@@ -38,11 +39,11 @@ def test_native_gemmini_acknowledges_a_verified_residency_edge(tmp_path, monkeyp
     stamp(module, "forward", {design.name: design.sha256})
     edge, = reuse_options(entry, [design], "forward")
     source = tmp_path / "interface.mlir"
-    source.write_text(ir.print_generic(module))
+    source.write_text(ir.print_generic(adapt_tile_panel(module.clone(), design)))
     baseline = compile(repo, source, tmp_path / "baseline")
 
     select_reuse(module, [edge], [edge["id"]])
-    source.write_text(ir.print_generic(module))
+    source.write_text(ir.print_generic(adapt_tile_panel(module, design)))
     request = tmp_path / "selection.json"
     request.write_text(json.dumps({
         "input_sha256": sha256_file(source),
