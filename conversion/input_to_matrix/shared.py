@@ -38,11 +38,11 @@ def _legacy_products(dispatch):
     return left, rhs, scale.value.data if scale is not None else None, len(epilogue) == 2
 
 
-def _structured_products(dispatch):
+def _structured_products(dispatch, placed=None):
     from merlin.compiler.interface import structured
 
-    block = dispatch.regions[0].block
-    products = structured.projections(dispatch)
+    block = placed.block if placed is not None else dispatch.regions[0].block
+    products = placed.projections() if placed is not None else structured.projections(dispatch)
     first = products[0]
     if any(product.scale != first.scale or product.relu != first.relu for product in products):
         raise ValueError("shared projections need the same exact readout")
@@ -50,16 +50,19 @@ def _structured_products(dispatch):
     return left, block.args[first.operands[1]], first.scale, first.relu
 
 
-def lower(dispatch, design, symbol):
-    block = dispatch.regions[0].block
-    products = _structured_products if "body" in dispatch.attributes else _legacy_products
-    left, rhs, scale, relu = products(dispatch)
+def lower(dispatch, design, symbol, *, placed=None):
+    block = placed.block if placed is not None else dispatch.regions[0].block
+    if placed is not None or "body" in dispatch.attributes:
+        left, rhs, scale, relu = _structured_products(dispatch, placed)
+    else:
+        left, rhs, scale, relu = _legacy_products(dispatch)
     if len(left[0].type.get_shape()) != 2:
         raise ValueError("shared projection requires rank-two products")
     m, k = left[0].type.get_shape()
     _, n = rhs.type.get_shape()
     count = len(left)
-    mapping = dispatch.attributes["mapping"].data
+    attrs = placed.attributes if placed is not None else dispatch.attributes
+    mapping = attrs["mapping"].data
     spec = design.software["mappings"][mapping]
     bindings = design.software["readout_bindings"][mapping]
     dim = spec["tile"][0]

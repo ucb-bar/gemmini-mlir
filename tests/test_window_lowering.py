@@ -16,6 +16,7 @@ from merlin.compiler.discovery.convolution_window import match
 from merlin.compiler.frontend import ir
 from merlin.compiler.frontend.prepare import FrontendProgram
 from merlin.compiler.pipeline import lower_prepared
+from merlin.compiler.placement import outlined as placement
 from merlin.contracts import load_design
 from merlin.oot.grading.families import conv_program
 from merlin.oot.repository.dispatch_checks import requirements
@@ -57,6 +58,7 @@ def test_match_preserves_window_geometry_and_observable_results(batch, kernel, p
     captured = m2m.convert(model, (image, weights, bias))
     program = FrontendProgram.from_prepared_ir("forward", captured.mlir_text)
     lowered = lower_prepared(program, [load_design(spec)], FUSION)
+    outlined = lower_prepared(program, [load_design(spec)], FUSION, outlined=True)
     module = ir.parse(lowered.text)
 
     dispatch, = (op for op in module.walk() if interface.op_name(op) == interface.DISPATCH)
@@ -75,6 +77,16 @@ def test_match_preserves_window_geometry_and_observable_results(batch, kernel, p
     expected = model(image, weights, bias)
     expected = expected if isinstance(expected, tuple) else (expected,)
     for actual, golden in zip(result, expected, strict=True):
+        np.testing.assert_array_equal(actual, golden.numpy())
+    assert "merlin_iface" not in outlined.text
+    placed_module = ir.parse(outlined.text)
+    placed, = placement.dispatches(placed_module)
+    assert placed.window().window == conv.window
+    left, right = {}, {}
+    assert requirements(lowered.text, contracts=left) == requirements(outlined.text, contracts=right)
+    assert left == right
+    for actual, golden in zip(reference.evaluate(placed_module, [v.numpy() for v in (image, weights, bias)]),
+                              expected, strict=True):
         np.testing.assert_array_equal(actual, golden.numpy())
 
 

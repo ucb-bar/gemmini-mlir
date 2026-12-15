@@ -61,24 +61,28 @@ def _legacy_product(dispatch):
     return params
 
 
-def _product(dispatch, design):
+def _product(dispatch, design, placed=None):
     """Admit a single product with an exact, synchronous readout."""
-    mapping = dispatch.attributes["mapping"].data
-    if dispatch.attributes["unit"].data != design.name or mapping != "matmul":
+    attrs = placed.attributes if placed is not None else dispatch.attributes
+    mapping = attrs["mapping"].data
+    if attrs["unit"].data != design.name or mapping != "matmul":
         raise ValueError("the native matrix lowering requires the selected Gemmini mapping")
-    if tuple(dispatch.attributes["resident_results"].get_values()):
+    if tuple(attrs["resident_results"].get_values()):
         raise ValueError("the native matrix lowering requires materialized results")
     arguments = dispatch.operands
-    if "body" not in dispatch.attributes:
+    if placed is None and "body" not in attrs:
         params = _legacy_product(dispatch)
-    elif "window" in dispatch.attributes:
-        params = {}
+    elif "window" in attrs:
+        params = {"bias_argument": 2, "scale": 1.0} if len(arguments) == 3 else {}
     else:
         from merlin.compiler.interface import structured
 
-        product, = structured.projections(dispatch)
-        arguments = tuple(dispatch.operands[i] for i in product.operands)
-        params = {"scale": product.scale}
+        product, = placed.projections() if placed is not None else structured.projections(dispatch)
+        indices = product.operands if product.bias is None else (*product.operands, product.bias)
+        arguments = tuple(dispatch.operands[i] for i in indices)
+        params = {} if product.scale is None else {"scale": product.scale}
+        if product.bias is not None:
+            params["bias_argument"] = 2
         if product.relu:
             params["relu"] = True
     if "scale" in params:
@@ -102,7 +106,19 @@ def compile_mixed(source, design_path, destination, *, schedule="stream_tiles", 
         raise ValueError(f"unknown convolution schedule {convolution!r}")
     module = ir.parse(source_text)
     module.verify()
-    census = interface.verify(module, [design])
+    from merlin.compiler.placement import outlined
+
+    placed_calls = {}
+    if outlined.UNITS in module.attributes:
+        census = outlined.verify(module, [design])
+        placed_calls = {row.call: row for row in outlined.dispatches(module)}
+        units = module.attributes.pop(outlined.UNITS)
+    else:
+        census = interface.verify(module, [design])
+        units = module.attributes.pop("merlin_iface.units")
+        if module.attributes.pop("merlin_iface.tile_reuse", builtin.ArrayAttr([])):
+            raise ValueError("the mixed interface has cross-call device residency")
+        module.attributes.pop("merlin_iface.program")
     mapping = design.software["mappings"].get("matmul", {})
     if (design.name != "gemmini" or mapping.get("tile") != [16, 16, 16] or mapping["transpose_weights"]
             or design.memory(mapping["operand_storage"])["rows"] < 32):
@@ -113,12 +129,8 @@ def compile_mixed(source, design_path, destination, *, schedule="stream_tiles", 
     if not used <= commands:
         raise ValueError("the Gemmini ISA does not declare every matrix command")
     refuse(policy, used, "the mixed Gemmini compiler")
-    units = module.attributes.pop("merlin_iface.units")
     if units != builtin.DictionaryAttr({design.name: builtin.StringAttr(design.sha256)}):
         raise ValueError("the mixed interface must pin the selected Gemmini design")
-    if module.attributes.pop("merlin_iface.tile_reuse", builtin.ArrayAttr([])):
-        raise ValueError("the mixed interface has cross-call device residency")
-    module.attributes.pop("merlin_iface.program")
     destination.mkdir(parents=True, exist_ok=False)
     tools = Tools.find()
     if tools.chipyard is None:
@@ -127,25 +139,31 @@ def compile_mixed(source, design_path, destination, *, schedule="stream_tiles", 
     dispatches, routines, fused_dispatches = [], {}, []
     operand_transposes = {}
     for op in list(ir.entry_function(module).body.block.ops):
+        placed = placed_calls.get(op)
         if interface.op_name(op) == "merlin_iface.tile":
             raise ValueError("the mixed raw path requires a dispatch, not a bound tile")
-        if interface.op_name(op) != interface.DISPATCH:
+        if placed is None and interface.op_name(op) != interface.DISPATCH:
             continue
         symbol = f"merlin_gemmini_dispatch_{len(dispatches)}"
-        sites = [value.data for value in op.attributes["sites"]]
-        retained = getattr(op.attributes.get("retain"), "data", None)
-        if retained == "rhs" or sum(interface.op_name(child) == interface.MATMUL for child in op.regions[0].block.ops) > 1:
-            arguments, routines[symbol] = shared.lower(op, design, symbol)
+        attrs = placed.attributes if placed is not None else op.attributes
+        sites = [value.data for value in attrs["sites"]]
+        retained = getattr(attrs.get("retain"), "data", None)
+        if retained == "rhs" or (placed is None and sum(interface.op_name(child) == interface.MATMUL
+                                                       for child in op.regions[0].block.ops) > 1):
+            arguments, routines[symbol] = shared.lower(op, design, symbol, placed=placed)
             replace_with_call(module, op, symbol, arguments=arguments)
             dispatches.append({"symbol": symbol, "path": "shared_rhs", "sites": sites})
             continue
-        mapping_name, params, arguments = _product(op, design)
+        mapping_name, params, arguments = _product(op, design, placed)
         if "bias_argument" in params:
             if "MVIN3" not in commands:
                 raise ValueError("the Gemmini ISA does not declare the bias load channel")
             refuse(policy, ("MVIN3",), "the Gemmini bias preload")
-        direct = getattr(op.attributes.get("schedule"), "data", None) == "direct_convolution"
-        conv = window.match(op) if direct or (convolution != "im2col" and not params) else None
+        direct = getattr(attrs.get("schedule"), "data", None) == "direct_convolution"
+        if placed is not None:
+            conv = placed.window() if direct else None
+        else:
+            conv = window.match(op) if direct or (convolution != "im2col" and not params) else None
         if direct and conv is None:
             raise ValueError("selected direct convolution has no exact window lowering")
         path = "matmul"
@@ -160,7 +178,8 @@ def compile_mixed(source, design_path, destination, *, schedule="stream_tiles", 
             if params and not narrowed:
                 raise ValueError("unsupported direct convolution epilogue")
             # Saved flattened interfaces can still use the old late epilogue route.
-            legacy = "body" not in op.attributes and interface.op_name(op.regions[0].block.first_op) != interface.CONV2D
+            legacy = (placed is None and "body" not in attrs
+                      and interface.op_name(op.regions[0].block.first_op) != interface.CONV2D)
             fused = window.epilogue(conv, op) if legacy and not params else None
             routines[symbol] = direct_conv.emit(conv, design, mapping_name, symbol, drain=convolution != "direct_overlap",
                                                 fused=narrowed or fused is not None)
@@ -189,6 +208,8 @@ def compile_mixed(source, design_path, destination, *, schedule="stream_tiles", 
     if not dispatches:
         raise ValueError("the mixed native compiler requires at least one physical dispatch")
 
+    for placed in placed_calls.values():
+        Rewriter.erase_op(placed.function)
     eliminate_dead(ir.entry_function(module))
     for dispatch in fused_dispatches:
         Rewriter.erase_op(dispatch)
@@ -209,7 +230,8 @@ def compile_mixed(source, design_path, destination, *, schedule="stream_tiles", 
     return record
 
 
-def compile_bundle(bundle, design_path, destination, plan, *, schedule="stream_tiles", structured_dispatches=False):
+def compile_bundle(bundle, design_path, destination, plan, *, schedule="stream_tiles", structured_dispatches=False,
+                   outlined_dispatches=False):
     """Apply one checked compiler plan to a PyTorch capture and emit RV64 objects."""
     from merlin.compiler.pipeline import load_plan, lower, write
     from merlin.oot.repository.hooks import production_plan_problem
@@ -218,6 +240,8 @@ def compile_bundle(bundle, design_path, destination, plan, *, schedule="stream_t
     if problem := production_plan_problem(resolved):
         raise ValueError(problem)
     options = {"structured": True} if structured_dispatches else {}
+    if outlined_dispatches:
+        options["outlined"] = True
     programs = lower(bundle, [load_design(design_path)], resolved, keep_stages=True,
                      supports_region=supports_region, **options)
     destination.mkdir(parents=True, exist_ok=False)
@@ -234,17 +258,20 @@ def main():
     parser.add_argument("--design", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--schedule", choices=SCHEDULES, default=SCHEDULES[0])
-    parser.add_argument("--structured-dispatches", action="store_true",
-                        help="emit standard MLIR dispatch bodies when compiling a bundle with --plan")
+    boundary = parser.add_mutually_exclusive_group()
+    boundary.add_argument("--structured-dispatches", action="store_true",
+                          help="emit standard MLIR dispatch bodies when compiling a bundle with --plan")
+    boundary.add_argument("--outlined-dispatches", action="store_true",
+                          help="use placed standard MLIR functions when compiling a bundle with --plan")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--plan", type=Path, help="compile a capture bundle with a reusable Merlin plan")
     mode.add_argument("--convolution", choices=("im2col", "direct", "direct_overlap"), default="im2col")
     args = parser.parse_args()
-    if args.structured_dispatches and args.plan is None:
-        parser.error("--structured-dispatches requires --plan")
+    if (args.structured_dispatches or args.outlined_dispatches) and args.plan is None:
+        parser.error("select a dispatch format with --plan")
     if args.plan is not None:
         compile_bundle(args.input, args.design, args.out, args.plan, schedule=args.schedule,
-                       structured_dispatches=args.structured_dispatches)
+                       structured_dispatches=args.structured_dispatches, outlined_dispatches=args.outlined_dispatches)
     else:
         compile_mixed(args.input, args.design, args.out, schedule=args.schedule, convolution=args.convolution)
 

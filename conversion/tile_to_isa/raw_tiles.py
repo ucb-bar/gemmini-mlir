@@ -47,7 +47,8 @@ def convert(text: str, *, tile, catalog, dim, controls) -> str:
     module.verify()
     unit = builtin.DictionaryAttr({"gemmini": builtin.StringAttr(catalog["design_sha256"])})
     function, = module.body.block.ops
-    if (module.attributes.get("merlin_iface.units") != unit or not isinstance(function, func.FuncOp)
+    if (module.attributes.get("merlin.units", module.attributes.get("merlin_iface.units")) != unit
+            or not isinstance(function, func.FuncOp)
             or function.sym_name.data != "forward" or len(function.body.blocks) != 1):
         raise ValueError("the native Gemmini stage requires the pinned forward function")
     block = function.body.block
@@ -62,7 +63,9 @@ def convert(text: str, *, tile, catalog, dim, controls) -> str:
         raise ValueError("raw Gemmini tiles take function arguments and return each result exactly once")
 
     retain = set()
-    for request in module.attributes.get("merlin_iface.tile_reuse", builtin.ArrayAttr([])):
+    reuse = module.attributes.get("merlin.tile_reuse", module.attributes.get("merlin_iface.tile_reuse",
+                                                                            builtin.ArrayAttr([])))
+    for request in reuse:
         row = request.data
         producer, consumer = (row[key].value.data for key in ("producer", "consumer"))
         if (row["kind"].data != "retain_weight" or row["unit"].data != "gemmini" or row["mapping"].data != "matmul"

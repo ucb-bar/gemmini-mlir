@@ -31,7 +31,8 @@ def finalize(source, destination, record, *, package):
     tiles = Parser(ctx, stages["tile"].read_text()).parse_module()
     applied = [{key: value.value.data if isinstance(value, builtin.IntegerAttr) else value.data
                 for key, value in row.data.items()}
-               for row in tiles.attributes.get("merlin_iface.tile_reuse", builtin.ArrayAttr([]))]
+               for row in tiles.attributes.get("merlin.tile_reuse", tiles.attributes.get(
+                   "merlin_iface.tile_reuse", builtin.ArrayAttr([])))]
     if applied != request.get("tile_reuse", []):
         raise ValueError("Gemmini residency request differs from the accepted tile IR")
     count = sum(op.name == "gemmini_tile.matmul" for op in tiles.walk())

@@ -90,3 +90,5 @@ The output includes the verified interface, dispatch search, and native object.
 Add `--structured-dispatches` with `--plan` to use standard MLIR bodies for
 direct signed INT8 convolution and scaled signed INT8 projections. The mixed
 compiler validates both body formats and uses the same native schedules.
+Use `--outlined-dispatches` to compile the signed INT8 path from private
+`func.func` definitions and `func.call` sites with placement metadata.
