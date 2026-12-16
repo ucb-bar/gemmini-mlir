@@ -17,6 +17,7 @@ from merlin.contracts import load_design
 from merlin.contracts.isa.policy import forbidden, refuse
 from merlin.contracts.numerics.arithmetic import bounded_signed_dot
 from merlin.infra.processes import run
+from merlin.runtime.device_calls import connect
 from merlin.runtime.host_calls import compile_host_graph, replace_with_call
 from merlin.runtime.toolchain import Tools
 
@@ -112,11 +113,14 @@ def compile_mixed(source, design_path, destination, *, schedule="stream_tiles", 
     module.verify()
     from merlin.compiler.placement import outlined
 
-    placed_calls = {}
+    placed_calls, placed_program = {}, None
     if outlined.UNITS in module.attributes:
+        from merlin.oot.placement import PlacedProgram
+
         census = outlined.verify(module, [design])
         placed_calls = {row.call: row for row in outlined.dispatches(module)}
-        units = module.attributes.pop(outlined.UNITS)
+        placed_program = PlacedProgram(source_text, design)
+        units = module.attributes[outlined.UNITS]
     else:
         census = interface.verify(module, [design])
         units = module.attributes.pop("merlin_iface.units")
@@ -159,7 +163,8 @@ def compile_mixed(source, design_path, destination, *, schedule="stream_tiles", 
             panel_receipt = {} if shared_rhs == "panels" else None
             arguments, routines[symbol] = shared.lower(op, design, symbol, placed=placed, panel_receipt=panel_receipt,
                                                        facts=facts)
-            replace_with_call(module, op, symbol, arguments=arguments)
+            if placed is None:
+                replace_with_call(module, op, symbol, arguments=arguments)
             dispatches.append({"symbol": symbol, "path": "shared_rhs_panels" if panel_receipt else "shared_rhs",
                                "sites": sites, **({"panel_schedule": panel_receipt} if panel_receipt else {})})
             continue
@@ -182,7 +187,6 @@ def compile_mixed(source, design_path, destination, *, schedule="stream_tiles", 
             n = conv.filters
             if conv.transpose_output:
                 m, n = n, m
-            arguments = window.operands(conv, op, operand_transposes)
             narrowed = "bias_argument" in params and params.get("scale") == 1.0 and "relu" not in params
             if params and not narrowed:
                 raise ValueError("unsupported direct convolution epilogue")
@@ -208,17 +212,19 @@ def compile_mixed(source, design_path, destination, *, schedule="stream_tiles", 
                     fused=narrowed or fused is not None,
                 )
                 path = "direct_overlap" if convolution == "direct_overlap" else "direct"
-            if narrowed:
-                replace_with_call(module, op, symbol, arguments=[*arguments, op.operands[2]])
-            elif fused is not None:
-                replace_with_call(module, fused.root, symbol, arguments=[*arguments, fused.bias])
-                fused_dispatches.append(op)
-                params.update(bias_argument=2, scale=1.0)
-            elif conv.transpose_output:
-                replace_with_call(module, op, symbol, arguments=arguments, restore=window.restore,
-                                  result_types=[builtin.TensorType(builtin.i32, (n, m))])
-            else:
-                replace_with_call(module, op, symbol, arguments=arguments)
+            if placed is None:
+                arguments = window.operands(conv, op, operand_transposes)
+                if narrowed:
+                    replace_with_call(module, op, symbol, arguments=[*arguments, op.operands[2]])
+                elif fused is not None:
+                    replace_with_call(module, fused.root, symbol, arguments=[*arguments, fused.bias])
+                    fused_dispatches.append(op)
+                    params.update(bias_argument=2, scale=1.0)
+                elif conv.transpose_output:
+                    replace_with_call(module, op, symbol, arguments=arguments, restore=window.restore,
+                                      result_types=[builtin.TensorType(builtin.i32, (n, m))])
+                else:
+                    replace_with_call(module, op, symbol, arguments=arguments)
         else:
             lhs, rhs = (arg.type.get_shape() for arg in arguments[:2])
             if len(lhs) not in (2, 3) or min(*lhs, *rhs) < 1 or not bounded_signed_dot(design, mapping_name, lhs[-1]):
@@ -227,18 +233,25 @@ def compile_mixed(source, design_path, destination, *, schedule="stream_tiles", 
             if len(lhs) == 3:
                 params["batch"] = lhs[0]
             routines[symbol] = emit(m, k, n, design, mapping_name, schedule=schedule, parameters=params, symbol=symbol)
-            replace_with_call(module, op, symbol, arguments=arguments)
+            if placed is None:
+                replace_with_call(module, op, symbol, arguments=arguments)
         dispatches.append({"symbol": symbol, "shape_mkn": (m, k, n), "path": path, **params,
                            "sites": sites, **specialization})
     if not dispatches:
         raise ValueError("the mixed native compiler requires at least one physical dispatch")
 
-    for placed in placed_calls.values():
-        Rewriter.erase_op(placed.function)
-    eliminate_dead(ir.entry_function(module))
-    for dispatch in fused_dispatches:
-        Rewriter.erase_op(dispatch)
-    eliminate_dead(ir.entry_function(module))
+    if placed_program is not None:
+        symbols = {index: symbol for index, symbol in enumerate(routines)}
+        connect(module, placed_program.contracts(), symbols, program_schedule=placed_program.schedule.record())
+        host_graph = destination / "host.graph.mlir"
+        host_graph.write_text(ir.print_generic(module))
+        module.attributes.pop(outlined.UNITS)
+        module.attributes.pop(outlined.REUSE, None)
+    else:
+        eliminate_dead(ir.entry_function(module))
+        for dispatch in fused_dispatches:
+            Rewriter.erase_op(dispatch)
+        eliminate_dead(ir.entry_function(module))
     host, scratch = compile_host_graph(module, destination, tools, timeout=timeout)
     include = tools.chipyard / "generators/gemmini/software/gemmini-rocc-tests"
     dispatches_source = destination / "dispatches.c"
@@ -251,6 +264,18 @@ def compile_mixed(source, design_path, destination, *, schedule="stream_tiles", 
               "artifact_sha256": sha256_file(artifact), "input_sha256": sha256_file(source),
               "design_sha256": design.sha256, "schedule": schedule, "convolution": convolution, "dispatches": dispatches,
               "census": census, "host_temporary_bytes": scratch}
+    if placed_program is not None:
+        from merlin.oot.repository.dispatch_checks import verify_program
+
+        executable = tools.bin / f"{tools.cc.name.removesuffix('-gcc')}-nm"
+        table = run([executable, "--defined-only", "--format=posix", device], timeout=timeout)
+        definitions = {fields[0] for line in table.output.splitlines()
+                       if len(fields := line.split()) >= 2 and fields[1].lower() == "t"}
+        proof = verify_program(source_text, host_graph.read_text(),
+                               {str(index): symbol for index, symbol in symbols.items()}, device_symbols=definitions)
+        proof["device_object_sha256"] = sha256_file(device)
+        write_pretty_json(destination / "program-schedule-lowering.json", proof)
+        record["program_schedule_lowering"] = "program-schedule-lowering.json"
     write_pretty_json(destination / "mixed.json", record)
     return record
 

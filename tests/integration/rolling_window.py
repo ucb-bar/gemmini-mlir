@@ -66,7 +66,9 @@ def run_case(spec, out, *, geometry, plan, design, tools, timeout):
         replay = replay_elf(executable, design.name, ("spike", "spike-timing"), native / "run",
                             design=spec.parent, tools=tools, timeout_s=timeout)
         assert replay["runs"][0]["passed"], replay
-        measurements[choice] = {"dispatch": dispatch, "replay": replay}
+        receipt = native / mixed["program_schedule_lowering"]
+        measurements[choice] = {"dispatch": dispatch, "replay": replay,
+                                "program_schedule_lowering": receipt.relative_to(out).as_posix()}
 
     proof = measurements["rolling"]["dispatch"]["rolling_window"]["proof"]
     assert proof["retained_rows_per_advance"] > 0
