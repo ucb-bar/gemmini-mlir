@@ -60,6 +60,25 @@ shared-KV placement packs each group's query rows into one plane. The optional
 when the accumulator can hold every live output row tile. Compare it with
 `stream_tiles` using the same capture and timing engine.
 
+For placed shared-weight groups with raw INT32 outputs, `--shared-rhs panels`
+uses Merlin's checked full-K weight panels. The compiler derives their width
+from the scratchpad budget and keeps the original host tensor strides. Each
+panel completes before its local rows can be reused. The `stream` default also
+reuses RHS tiles across consumers. Use `--facts PATH` to test ordered staging
+and compute phases when the supplied RTL facts match the backend's
+[ordering evidence](compiler/backend/conv_ordering.json). A different facts
+document keeps the fully drained panel schedule. The receipt records which
+phase checks were available and which schedule ran.
+
+From this checkout, the boundary test pairs both schedules on the same
+standard MLIR graph and checks every output on pinned Annotated Spike. The
+optional facts file enables a third arm with ordered phases.
+
+```sh
+PYTHONPATH=. python tests/integration/shared_panels.py \
+  --design "$MERLIN_DESIGN" --out out/shared-panels --facts "$GEMMINI_RTL_FACTS"
+```
+
 For dense 2-D convolution, `--convolution direct` recovers the input windows
 from affine maps or the frontend's static slice-and-concat graph. It keeps
 weight panels in the scratchpad when they fit and issues moves from the image.

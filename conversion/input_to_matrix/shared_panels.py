@@ -1,15 +1,18 @@
 """Bind Merlin's checked shared RHS phases to the Gemmini command ABI."""
 
+import json
 from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
 
+from merlin.common.digest import canonical_sha256, sha256_file
 from merlin.compiler.schedule.blocks import Load, Store
 from merlin.compiler.schedule.kernel_ir.codegen import emit_c_function
 from merlin.compiler.schedule.kernel_ir.ir import InstrDef, InstructionSet, Operand, Ptr, as_expr
 from merlin.compiler.schedule.nests.counted import decode_dense_call, encode_dense_call
 from merlin.compiler.target.systolic.dense.compact import DenseLoopAdapter, DenseLoopStorage, DenseMemoryView
-from merlin.compiler.target.systolic.panels.pipeline import DRAIN
+from merlin.compiler.target.systolic.panels.epochs import DensePanelEpochLaw
+from merlin.compiler.target.systolic.panels.pipeline import DRAIN, DenseRetainedReductionAdmission
 from merlin.compiler.target.systolic.planning import DenseProblem, DenseResources
 from merlin.compiler.target.systolic.shared_operands.shared_rhs import DenseRHSReuseLaw, schedule_dense_shared_rhs_panels
 
@@ -39,7 +42,53 @@ COMMANDS = {
 }
 
 
-def lower(design, mapping, symbol, args, inputs, outputs, *, m, k, n, source_identity):
+def _ordered_epoch_support(design, adapter, k_tiles, n_tiles, facts):
+    """Use the backend's selected RTL evidence only for disjoint pure phases."""
+    source = Path(__file__).parents[2] / "compiler" / "backend" / "conv_ordering.json"
+    record = json.loads(source.read_text())
+    order = record["ordering"]
+    facts_sha256 = sha256_file(facts)
+    order_sha256 = canonical_sha256(order)
+    queues = record["finite_entries"]
+    completion = design.software["programming"]["completion"]
+    if (
+        facts_sha256 != record["base_facts_sha256"]
+        or order_sha256 != record["canonical_ordering_sha256"]
+        or order["status"] != "derived"
+        or order["unknown"]
+        or order["completion_order"]["execute"]["order"] != "in_order"
+        or completion["engine"]["load"] != "local rows written"
+        or completion["engine"]["store"] != "local rows dispatched"
+        or any(queues[unit]["status"] != "derived" or queues[unit]["value"] < 1
+               for unit in ("load", "execute", "store"))
+    ):
+        return {}
+    facts_document = json.loads(Path(facts).read_text())
+    if (
+        facts_document["inputs"]["target"] != design.name
+        or facts_document["inputs"]["generic_hw_sha256"] != order["provenance"]["core_hw_generic"]["sha256"]
+        or facts_document["facts"]["simulation_correspondence"]["status"] != "structurally_equivalent"
+        or queues["execute"]["value"] < 2
+    ):
+        return {}
+    identity = f"gemmini:checked-pure-phases:{facts_sha256}:{order_sha256}"
+    law = DensePanelEpochLaw(
+        adapter.configuration_identity, adapter.numerical_policy_identity, identity,
+        # Disjoint loads and full fences at boundaries obviate cross-queue
+        # overlap. The pure phase verifier checks every local footprint.
+        local_read_after_write=True, local_write_after_read=True, ordered_accumulator_writes=True,
+        accumulator_result_visibility=True, ordered_configuration_capture=True, finite_queue_progress=True,
+        complete_device_drain=True, exclusive_private_state=True,
+    )
+    admission = DenseRetainedReductionAdmission(
+        adapter.configuration_identity, adapter.numerical_policy_identity, identity,
+        max_issued_compute_pairs=k_tiles, max_issued_loads=k_tiles * n_tiles,
+        pending_compute_pairs=queues["execute"]["value"] // 2, pending_loads=queues["load"]["value"],
+    )
+    return {"epoch_law": law, "epoch_admission": admission}
+
+
+def lower(design, mapping, symbol, args, inputs, outputs, *, m, k, n, source_identity, facts=None):
     spec = design.software["mappings"][mapping]
     dim = spec["tile"][0]
     spad = design.memory(spec["operand_storage"])
@@ -88,10 +137,13 @@ def lower(design, mapping, symbol, args, inputs, outputs, *, m, k, n, source_ide
         operands = tuple(row for row in call.args if row[0] != "host")
         return member, decode_dense_call(replace(call, instr=mnemonic, args=operands))
 
+    ordering = {} if facts is None else _ordered_epoch_support(
+        design, adapter, k_tiles, min(panel_tile_limit, (n + dim - 1) // dim), facts,
+    )
     result = schedule_dense_shared_rhs_panels(
         problems, resources, storages, adapter, encode_member=encode, project_member=project, source_identity=source_identity,
         name=f"{symbol}_panels", dtypes=("i8", "i8", "i32"), static_budget=256, external_buffers_disjoint=True,
-        retention_law=law, panel_tile_limit=panel_tile_limit,
+        retention_law=law, panel_tile_limit=panel_tile_limit, **ordering,
     )
     if result is None:
         return None

@@ -50,7 +50,7 @@ def _structured_products(dispatch, placed=None):
     return left, block.args[first.operands[1]], first.scale, first.relu
 
 
-def lower(dispatch, design, symbol, *, placed=None, panel_receipt=None):
+def lower(dispatch, design, symbol, *, placed=None, panel_receipt=None, facts=None):
     block = placed.block if placed is not None else dispatch.regions[0].block
     if placed is not None or "body" in dispatch.attributes:
         left, rhs, scale, relu = _structured_products(dispatch, placed)
@@ -103,7 +103,7 @@ def lower(dispatch, design, symbol, *, placed=None, panel_receipt=None):
         # The incumbent route already shares each RHS tile for equal M. Use
         # panel residency where its source group and full graph request it.
         result = lower_panels(design, mapping, symbol, args, names, outs, m=m, k=k, n=n,
-                              source_identity=ir_digest(placed.function))
+                              source_identity=ir_digest(placed.function), facts=facts)
         if result is not None:
             text, receipt = result
             panel_receipt.update(receipt)

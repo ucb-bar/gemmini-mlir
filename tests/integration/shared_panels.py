@@ -1,7 +1,7 @@
 """Compile and time an original shared-RHS graph across the scratchpad boundary.
 
 Run with the installed Merlin and the pinned Gemmini runtime tools:
-python tests/integration/shared_panels.py --design PATH --out PATH
+PYTHONPATH=. python tests/integration/shared_panels.py --design PATH --out PATH
 """
 
 import argparse
@@ -51,7 +51,7 @@ def graph(m, k, n):
 """
 
 
-def run(design_path, destination, engine, timeout):
+def run(design_path, destination, engine, timeout, facts=None):
     design_path = design_path.resolve()
     design = load_design(design_path)
     mapping = design.software["mappings"]["matmul"]
@@ -79,11 +79,15 @@ def run(design_path, destination, engine, timeout):
         expected = [a @ weights, b @ weights]
         harness_sources = harness(case, signature(source), inputs, expected, exact_float=True, warmup=True)
         arms = {}
-        for arm in ("stream", "panels"):
+        for arm in ("stream", "panels", *(("epochs",) if facts is not None else ())):
             native = case / arm
-            mixed = compile_mixed(path, design_path, native, shared_rhs=arm)
+            mixed = compile_mixed(path, design_path, native, shared_rhs="panels" if arm == "epochs" else arm,
+                                  facts=facts if arm == "epochs" else None)
             routes = [row["path"] for row in mixed["dispatches"]]
             assert routes == ["shared_rhs" if arm == "stream" else "shared_rhs_panels"], routes
+            if arm == "epochs":
+                phase = mixed["dispatches"][0]["panel_schedule"]
+                assert all(part["proof"]["epoch_mode"] == "pure_phase_batches" for part in phase["parts"])
             elf = native / "forward.elf"
             if error := tools.link([*harness_sources, native / mixed["artifact"]], elf, host=True):
                 raise RuntimeError(error)
@@ -92,6 +96,17 @@ def run(design_path, destination, engine, timeout):
             if not verdict["passed"]:
                 raise RuntimeError(verdict)
             arms[arm] = verdict
+        if engine == "spike-timing":
+            assert all(
+                row["engine_build"]["pinned"] and row["profile"]["timing_complete"]
+                and row["profile"]["target_commands"]["compute_ws"] > 0 for row in arms.values()
+            )
+            stream = arms["stream"]["profile"]["target_commands"]
+            panels = arms["panels"]["profile"]["target_commands"]
+            assert panels["load"] < stream["load"] and panels["store"] == stream["store"]
+            if "epochs" in arms:
+                epochs = arms["epochs"]["profile"]["target_commands"]
+                assert epochs["load"] == panels["load"] and epochs["fence"] < panels["fence"]
         output[str(n)] = arms
     receipt = {"boundary_n": bound, "k": k, "engine": engine, "cases": output}
     write_pretty_json(destination / "comparison.json", receipt)
@@ -103,6 +118,7 @@ if __name__ == "__main__":
     parser.add_argument("--design", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--engine", default="spike-timing")
+    parser.add_argument("--facts", type=Path, help="include a third arm using target-qualified ordered epochs")
     parser.add_argument("--timeout", type=float, default=120)
     args = parser.parse_args()
-    run(args.design, args.out, args.engine, args.timeout)
+    run(args.design, args.out, args.engine, args.timeout, args.facts)
