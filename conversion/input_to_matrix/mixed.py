@@ -9,7 +9,7 @@ from xdsl.rewriter import Rewriter
 
 from conversion.input_to_matrix import direct_conv, shared, window
 from conversion.input_to_matrix.raw_matmul import SCHEDULES, emit
-from merlin.common.digest import sha256_file, write_pretty_json
+from merlin.common.digest import sha256_file, sha256_text, write_pretty_json
 from merlin.compiler import interface
 from merlin.compiler.frontend import ir
 from merlin.compiler.normalize.canonical import eliminate_dead
@@ -22,6 +22,7 @@ from merlin.runtime.toolchain import Tools
 
 
 MATRIX_COMMANDS = ("FLUSH", "CONFIG", "MVIN", "MVIN2", "PRELOAD", "COMPUTE_PRELOADED", "MVOUT")
+CONVOLUTION_SCHEDULES = ("im2col", "direct", "direct_overlap", "rolling")
 
 
 def supports_region(region):
@@ -103,7 +104,7 @@ def compile_mixed(source, design_path, destination, *, schedule="stream_tiles", 
     """Emit one host object and device routines from the pinned interface."""
     design = load_design(design_path)
     source_text = source.read_text()
-    if convolution not in ("im2col", "direct", "direct_overlap"):
+    if convolution not in CONVOLUTION_SCHEDULES:
         raise ValueError(f"unknown convolution schedule {convolution!r}")
     if shared_rhs not in ("stream", "panels"):
         raise ValueError(f"unknown shared RHS schedule {shared_rhs!r}")
@@ -122,6 +123,8 @@ def compile_mixed(source, design_path, destination, *, schedule="stream_tiles", 
         if module.attributes.pop("merlin_iface.tile_reuse", builtin.ArrayAttr([])):
             raise ValueError("the mixed interface has cross-call device residency")
         module.attributes.pop("merlin_iface.program")
+    if convolution == "rolling" and not any(row.schedule == "direct_convolution" for row in placed_calls.values()):
+        raise ValueError("rolling requires a checked direct convolution in standard placed MLIR")
     mapping = design.software["mappings"].get("matmul", {})
     if (design.name != "gemmini" or mapping.get("tile") != [16, 16, 16] or mapping["transpose_weights"]
             or design.memory(mapping["operand_storage"])["rows"] < 32):
@@ -172,7 +175,7 @@ def compile_mixed(source, design_path, destination, *, schedule="stream_tiles", 
             conv = window.match(op) if direct or (convolution != "im2col" and not params) else None
         if direct and conv is None:
             raise ValueError("selected direct convolution has no exact window lowering")
-        path = "matmul"
+        path, specialization = "matmul", {}
         if conv is not None:
             m = conv.window.input_shape[0] * prod(conv.window.output_spatial)
             k = prod(conv.window.kernel) * conv.window.input_shape[-1]
@@ -187,8 +190,24 @@ def compile_mixed(source, design_path, destination, *, schedule="stream_tiles", 
             legacy = (placed is None and "body" not in attrs
                       and interface.op_name(op.regions[0].block.first_op) != interface.CONV2D)
             fused = window.epilogue(conv, op) if legacy and not params else None
-            routines[symbol] = direct_conv.emit(conv, design, mapping_name, symbol, drain=convolution != "direct_overlap",
-                                                fused=narrowed or fused is not None)
+            if convolution == "rolling":
+                from conversion.input_to_matrix import rolling_conv
+
+                source_identity = sha256_text(ir.print_custom(placed.function))
+                routine, rolling_ir, receipt = rolling_conv.emit(
+                    conv, design, mapping_name, symbol, source_identity, fused=narrowed,
+                )
+                routines[symbol] = routine
+                artifact_name = f"rolling-{len(dispatches)}.mlir"
+                (destination / artifact_name).write_text(rolling_ir)
+                specialization = {"rolling_window": {**receipt, "artifact": artifact_name}}
+                path = "rolling"
+            else:
+                routines[symbol] = direct_conv.emit(
+                    conv, design, mapping_name, symbol, drain=convolution != "direct_overlap",
+                    fused=narrowed or fused is not None,
+                )
+                path = "direct_overlap" if convolution == "direct_overlap" else "direct"
             if narrowed:
                 replace_with_call(module, op, symbol, arguments=[*arguments, op.operands[2]])
             elif fused is not None:
@@ -200,7 +219,6 @@ def compile_mixed(source, design_path, destination, *, schedule="stream_tiles", 
                                   result_types=[builtin.TensorType(builtin.i32, (n, m))])
             else:
                 replace_with_call(module, op, symbol, arguments=arguments)
-            path = "direct_overlap" if convolution == "direct_overlap" else "direct"
         else:
             lhs, rhs = (arg.type.get_shape() for arg in arguments[:2])
             if len(lhs) not in (2, 3) or min(*lhs, *rhs) < 1 or not bounded_signed_dot(design, mapping_name, lhs[-1]):
@@ -210,7 +228,8 @@ def compile_mixed(source, design_path, destination, *, schedule="stream_tiles", 
                 params["batch"] = lhs[0]
             routines[symbol] = emit(m, k, n, design, mapping_name, schedule=schedule, parameters=params, symbol=symbol)
             replace_with_call(module, op, symbol, arguments=arguments)
-        dispatches.append({"symbol": symbol, "shape_mkn": (m, k, n), "path": path, **params, "sites": sites})
+        dispatches.append({"symbol": symbol, "shape_mkn": (m, k, n), "path": path, **params,
+                           "sites": sites, **specialization})
     if not dispatches:
         raise ValueError("the mixed native compiler requires at least one physical dispatch")
 
@@ -236,7 +255,8 @@ def compile_mixed(source, design_path, destination, *, schedule="stream_tiles", 
     return record
 
 
-def compile_bundle(bundle, design_path, destination, plan, *, schedule="stream_tiles", structured_dispatches=False,
+def compile_bundle(bundle, design_path, destination, plan, *, schedule="stream_tiles", convolution="im2col",
+                   structured_dispatches=False,
                    outlined_dispatches=None, shared_rhs="stream", facts=None):
     """Apply one checked compiler plan to a PyTorch capture and emit RV64 objects."""
     from merlin.compiler.pipeline import load_plan, lower, write
@@ -252,7 +272,7 @@ def compile_bundle(bundle, design_path, destination, plan, *, schedule="stream_t
     for program in programs:
         directory = destination / program.name
         compile_mixed(directory / "interface.mlir", design_path, directory / "native", schedule=schedule,
-                      shared_rhs=shared_rhs, facts=facts)
+                      convolution=convolution, shared_rhs=shared_rhs, facts=facts)
     return programs
 
 
@@ -271,14 +291,14 @@ def main():
                           help="use placed standard MLIR functions (the default with --plan)")
     boundary.add_argument("--legacy-dispatches", dest="outlined_dispatches", action="store_false",
                           help="replay the historical dispatch format with --plan")
-    mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--plan", type=Path, help="compile a capture bundle with a reusable Merlin plan")
-    mode.add_argument("--convolution", choices=("im2col", "direct", "direct_overlap"), default="im2col")
+    parser.add_argument("--plan", type=Path, help="compile a capture bundle with a reusable Merlin plan")
+    parser.add_argument("--convolution", choices=CONVOLUTION_SCHEDULES, default="im2col")
     args = parser.parse_args()
     if (args.structured_dispatches or args.outlined_dispatches is not None) and args.plan is None:
         parser.error("select a dispatch format with --plan")
     if args.plan is not None:
         compile_bundle(args.input, args.design, args.out, args.plan, schedule=args.schedule,
+                       convolution=args.convolution,
                        structured_dispatches=args.structured_dispatches, outlined_dispatches=args.outlined_dispatches,
                        shared_rhs=args.shared_rhs, facts=args.facts)
     else:

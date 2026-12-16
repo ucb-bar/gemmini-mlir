@@ -70,6 +70,24 @@ and compute phases when the supplied RTL facts match the backend's
 document keeps the fully drained panel schedule. The receipt records which
 phase checks were available and which schedule ran.
 
+### Rolling convolution
+
+Use `--convolution rolling` with standard placed MLIR containing a checked
+`direct_convolution` dispatch. It stages a padded input-row ring in scratchpad,
+then issues strided mesh reads over source rows reused by later output rows.
+The plan requires vertical tap reuse, one bank for the ring and disjoint storage
+for a complete weight panel. The compiler verifies `rolling-*.mlir` with
+Merlin's Z3-dependent checker, fences before consuming and recycling the ring,
+and records the physical buffers and proof in `mixed.json`.
+
+From the Merlin checkout, run the paired PyTorch and Gemmini execution with
+a Python environment providing PyTorch, model2MLIR and `z3-solver`:
+
+```sh
+PYTHONPATH="src:../gemmini-mlir" python ../gemmini-mlir/tests/integration/rolling_window.py \
+  --design examples/designs/gemmini/spec --out out/rolling-window
+```
+
 From this checkout, the boundary test pairs both schedules on the same
 standard MLIR graph and checks every output on pinned Annotated Spike. The
 optional facts file enables a third arm with ordered phases.

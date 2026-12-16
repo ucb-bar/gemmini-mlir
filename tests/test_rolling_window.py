@@ -1,0 +1,65 @@
+"""Check refusal and emitted rolling-window receipts without a simulator."""
+
+from dataclasses import replace
+from types import SimpleNamespace
+
+import pytest
+
+from conversion.input_to_matrix import rolling_conv
+from merlin.common.digest import sha256_text
+from merlin.common.paths import repo_root
+from merlin.compiler.discovery.convolution_window import fits_index_width
+from merlin.compiler.semantic.convolution import Window2D
+from merlin.contracts import load_design
+
+
+@pytest.fixture
+def design():
+    return load_design(repo_root() / "examples/designs/gemmini/spec")
+
+
+def convolution(shape, kernel=(3, 3), stride=(2, 2), pad=(1, 1, 1, 1)):
+    window = Window2D(shape, kernel, stride, padding=pad)
+    return SimpleNamespace(window=window, filters=19, fits_index_width=lambda bits: fits_index_width(window, 19, bits))
+
+
+def test_counts_checked_frontier_and_disjoint_buffers(design):
+    conv = convolution((2, 7, 33, 17))
+    source, mlir, receipt = rolling_conv.emit(conv, design, "matmul", "dispatch", "a" * 64, fused=True)
+    assert receipt["proof"]["actual_ir_sha256"] == sha256_text(mlir)
+    assert receipt["proof"]["dynamic_stage_rows"] == 18
+    assert receipt["proof"]["unstaged_reference_rows"] == 24
+    assert receipt["physical"]["channel_planes"] == 2
+    assert receipt["physical"]["input_row_stride"] == 2
+    ring, weights = receipt["physical"]["ring_scratchpad_rows"], receipt["physical"]["weight_scratchpad_rows"]
+    assert ring[1] <= receipt["physical"]["scratchpad_bank_rows"]
+    assert ring[1] == weights[0] < weights[1] <= design.memory("scratchpad")["rows"]
+    assert "gemmini_extended_config_ex(WEIGHT_STATIONARY, NO_ACTIVATION, 0, 2, 0, 0)" in source
+    assert "rolling_window.await" in mlir and "rolling_window.complete" in mlir
+
+
+@pytest.mark.parametrize(("shape", "kernel", "stride", "message"), [
+    ((1, 7, 33, 17), (1, 1), (1, 1), "vertically reused source taps"),
+    ((1, 7, 2500, 80), (3, 3), (1, 1), "does not fit one scratchpad bank"),
+])
+def test_refuses_non_reusing_or_oversized_window(design, shape, kernel, stride, message):
+    with pytest.raises(ValueError, match=message):
+        rolling_conv.emit(convolution(shape, kernel, stride), design, "matmul", "dispatch", "a" * 64)
+
+
+def test_refuses_incompatible_strided_mesh_encoding(design):
+    from copy import deepcopy
+
+    isa = deepcopy(design.isa)
+    for ins in isa["instructions"]:
+        if ins["id"] == "CONFIG":
+            for form in ins["payloads"]:
+                if form["name"] == "execute":
+                    for register in form["registers"]:
+                        for field in register["fields"]:
+                            if field["name"] == "a_stride":
+                                field["offset"] += 1
+                                field["width"] -= 1
+    with pytest.raises(ValueError) as refused:
+        rolling_conv.emit(convolution((2, 7, 33, 17)), replace(design, isa=isa), "matmul", "dispatch", "a" * 64)
+    assert "CONFIG.execute.rs1.a_stride" in str(refused.value)
