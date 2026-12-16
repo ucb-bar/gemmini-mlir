@@ -1,0 +1,108 @@
+"""Compile and time an original shared-RHS graph across the scratchpad boundary.
+
+Run with the installed Merlin and the pinned Gemmini runtime tools:
+python tests/integration/shared_panels.py --design PATH --out PATH
+"""
+
+import argparse
+from pathlib import Path
+
+import numpy as np
+
+from conversion.input_to_matrix.mixed import compile_mixed, supports_region
+from merlin.common.digest import write_pretty_json
+from merlin.compiler.frontend.prepare import FrontendProgram
+from merlin.compiler.pipeline import lower_prepared
+from merlin.contracts import load_design
+from merlin.oot.grading.phase import harness
+from merlin.runtime.abi import signature
+from merlin.runtime.elf import replay_elf
+from merlin.runtime.toolchain import Tools
+
+
+def graph(m, k, n):
+    lhs, rhs, out = f"tensor<{m}x{k}xi8>", f"tensor<{k}x{n}xi8>", f"tensor<{m}x{n}xi32>"
+
+    def product(i, left):
+        return f"""
+    %empty{i} = tensor.empty() : {out}
+    %zero{i} = arith.constant 0 : i32
+    %fill{i} = linalg.fill ins(%zero{i} : i32) outs(%empty{i} : {out}) -> {out}
+    %p{i} = linalg.generic {{
+      indexing_maps = [affine_map<(m,n,k)->(m,k)>, affine_map<(m,n,k)->(k,n)>, affine_map<(m,n,k)->(m,n)>],
+      iterator_types = ["parallel", "parallel", "reduction"]
+    }} ins(%{left}, %w : {lhs}, {rhs}) outs(%fill{i} : {out}) {{
+      ^bb0(%x{i}: i8, %weight{i}: i8, %s{i}: i32):
+        %wide_x{i} = arith.extsi %x{i} : i8 to i32
+        %wide_w{i} = arith.extsi %weight{i} : i8 to i32
+        %v{i} = arith.muli %wide_x{i}, %wide_w{i} : i32
+        %sum{i} = arith.addi %s{i}, %v{i} : i32
+        linalg.yield %sum{i} : i32
+    }} -> {out}
+"""
+
+    return f"""module {{
+  func.func @forward(%a: {lhs}, %b: {lhs}, %w: {rhs}) -> ({out}, {out}) {{
+    {product(0, "a")}
+    {product(1, "b")}
+    return %p0, %p1 : {out}, {out}
+  }}
+}}
+"""
+
+
+def run(design_path, destination, engine, timeout):
+    design_path = design_path.resolve()
+    design = load_design(design_path)
+    mapping = design.software["mappings"]["matmul"]
+    dim = mapping["tile"][0]
+    m, k = 1, 8 * dim - 1
+    lhs_rows = ((k + dim - 1) // dim) * dim
+    bound = ((design.memory(mapping["operand_storage"])["rows"] - lhs_rows) // lhs_rows) * dim
+    tools = Tools.find()
+    output = {}
+    for n in (bound - 1, bound, bound + 1):
+        case = destination / f"n-{n}"
+        case.mkdir(parents=True)
+        source = graph(m, k, n)
+        (case / "original.mlir").write_text(source)
+        prepared = FrontendProgram.from_prepared_ir("forward", source)
+        plan = {"schema": "merlin.plan", "placement": {"shared_operands": True}}
+        placed = lower_prepared(prepared, [design], plan, supports_region=supports_region)
+        path = case / "placed.mlir"
+        path.write_text(placed.text)
+        write_pretty_json(case / "placement.json", placed.placement)
+        rng = np.random.default_rng(19)
+        inputs = [rng.integers(-64, 64, (m, k), dtype=np.int8) for _ in range(2)]
+        inputs.append(rng.integers(-64, 64, (k, n), dtype=np.int8))
+        a, b, weights = [arg.astype(np.int32) for arg in inputs]
+        expected = [a @ weights, b @ weights]
+        harness_sources = harness(case, signature(source), inputs, expected, exact_float=True, warmup=True)
+        arms = {}
+        for arm in ("stream", "panels"):
+            native = case / arm
+            mixed = compile_mixed(path, design_path, native, shared_rhs=arm)
+            routes = [row["path"] for row in mixed["dispatches"]]
+            assert routes == ["shared_rhs" if arm == "stream" else "shared_rhs_panels"], routes
+            elf = native / "forward.elf"
+            if error := tools.link([*harness_sources, native / mixed["artifact"]], elf, host=True):
+                raise RuntimeError(error)
+            replay = replay_elf(elf, design.name, (engine,), native / "run", tools=tools, timeout_s=timeout)
+            verdict = replay["runs"][0]
+            if not verdict["passed"]:
+                raise RuntimeError(verdict)
+            arms[arm] = verdict
+        output[str(n)] = arms
+    receipt = {"boundary_n": bound, "k": k, "engine": engine, "cases": output}
+    write_pretty_json(destination / "comparison.json", receipt)
+    return receipt
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--design", type=Path, required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--engine", default="spike-timing")
+    parser.add_argument("--timeout", type=float, default=120)
+    args = parser.parse_args()
+    run(args.design, args.out, args.engine, args.timeout)

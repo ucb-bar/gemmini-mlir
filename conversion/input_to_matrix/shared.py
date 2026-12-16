@@ -50,7 +50,7 @@ def _structured_products(dispatch, placed=None):
     return left, block.args[first.operands[1]], first.scale, first.relu
 
 
-def lower(dispatch, design, symbol, *, placed=None):
+def lower(dispatch, design, symbol, *, placed=None, panel_receipt=None):
     block = placed.block if placed is not None else dispatch.regions[0].block
     if placed is not None or "body" in dispatch.attributes:
         left, rhs, scale, relu = _structured_products(dispatch, placed)
@@ -96,6 +96,18 @@ def lower(dispatch, design, symbol, *, placed=None):
     args = [*(f"const elem_t *{inputs_by_index[arg]}" for arg in block.args),
             *(f"{output} *{name}" for name in outs)]
     arguments = list(dispatch.operands)
+    if not scaled and panel_receipt is not None and placed is not None:
+        from conversion.input_to_matrix.shared_panels import lower as lower_panels
+        from merlin.compiler.ir.certificates import ir_digest
+
+        # The incumbent route already shares each RHS tile for equal M. Use
+        # panel residency where its source group and full graph request it.
+        result = lower_panels(design, mapping, symbol, args, names, outs, m=m, k=k, n=n,
+                              source_identity=ir_digest(placed.function))
+        if result is not None:
+            text, receipt = result
+            panel_receipt.update(receipt)
+            return arguments, text
     return arguments, SOURCE.format(symbol=symbol, args=", ".join(args), dim=dim, count=count, m=m, k=k, n=n,
                                     inputs=", ".join(inputs_by_index[arg] for arg in left),
                                     outputs=", ".join(outs), output=output,

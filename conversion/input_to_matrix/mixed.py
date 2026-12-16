@@ -98,12 +98,15 @@ def _product(dispatch, design, placed=None):
     return mapping, params, arguments
 
 
-def compile_mixed(source, design_path, destination, *, schedule="stream_tiles", convolution="im2col", timeout=300):
+def compile_mixed(source, design_path, destination, *, schedule="stream_tiles", convolution="im2col",
+                  shared_rhs="stream", timeout=300):
     """Emit one host object and device routines from the pinned interface."""
     design = load_design(design_path)
     source_text = source.read_text()
     if convolution not in ("im2col", "direct", "direct_overlap"):
         raise ValueError(f"unknown convolution schedule {convolution!r}")
+    if shared_rhs not in ("stream", "panels"):
+        raise ValueError(f"unknown shared RHS schedule {shared_rhs!r}")
     module = ir.parse(source_text)
     module.verify()
     from merlin.compiler.placement import outlined
@@ -150,9 +153,11 @@ def compile_mixed(source, design_path, destination, *, schedule="stream_tiles", 
         retained = getattr(attrs.get("retain"), "data", None)
         if retained == "rhs" or (placed is None and sum(interface.op_name(child) == interface.MATMUL
                                                        for child in op.regions[0].block.ops) > 1):
-            arguments, routines[symbol] = shared.lower(op, design, symbol, placed=placed)
+            panel_receipt = {} if shared_rhs == "panels" else None
+            arguments, routines[symbol] = shared.lower(op, design, symbol, placed=placed, panel_receipt=panel_receipt)
             replace_with_call(module, op, symbol, arguments=arguments)
-            dispatches.append({"symbol": symbol, "path": "shared_rhs", "sites": sites})
+            dispatches.append({"symbol": symbol, "path": "shared_rhs_panels" if panel_receipt else "shared_rhs",
+                               "sites": sites, **({"panel_schedule": panel_receipt} if panel_receipt else {})})
             continue
         mapping_name, params, arguments = _product(op, design, placed)
         if "bias_argument" in params:
@@ -231,7 +236,7 @@ def compile_mixed(source, design_path, destination, *, schedule="stream_tiles", 
 
 
 def compile_bundle(bundle, design_path, destination, plan, *, schedule="stream_tiles", structured_dispatches=False,
-                   outlined_dispatches=None):
+                   outlined_dispatches=None, shared_rhs="stream"):
     """Apply one checked compiler plan to a PyTorch capture and emit RV64 objects."""
     from merlin.compiler.pipeline import load_plan, lower, write
     from merlin.oot.repository.hooks import production_plan_problem
@@ -245,7 +250,8 @@ def compile_bundle(bundle, design_path, destination, plan, *, schedule="stream_t
     write(programs, destination, resolved)
     for program in programs:
         directory = destination / program.name
-        compile_mixed(directory / "interface.mlir", design_path, directory / "native", schedule=schedule)
+        compile_mixed(directory / "interface.mlir", design_path, directory / "native", schedule=schedule,
+                      shared_rhs=shared_rhs)
     return programs
 
 
@@ -255,6 +261,7 @@ def main():
     parser.add_argument("--design", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--schedule", choices=SCHEDULES, default=SCHEDULES[0])
+    parser.add_argument("--shared-rhs", choices=("stream", "panels"), default="stream")
     boundary = parser.add_mutually_exclusive_group()
     boundary.add_argument("--structured-dispatches", action="store_true",
                           help="emit standard MLIR dispatch bodies when compiling a bundle with --plan")
@@ -270,9 +277,11 @@ def main():
         parser.error("select a dispatch format with --plan")
     if args.plan is not None:
         compile_bundle(args.input, args.design, args.out, args.plan, schedule=args.schedule,
-                       structured_dispatches=args.structured_dispatches, outlined_dispatches=args.outlined_dispatches)
+                       structured_dispatches=args.structured_dispatches, outlined_dispatches=args.outlined_dispatches,
+                       shared_rhs=args.shared_rhs)
     else:
-        compile_mixed(args.input, args.design, args.out, schedule=args.schedule, convolution=args.convolution)
+        compile_mixed(args.input, args.design, args.out, schedule=args.schedule, convolution=args.convolution,
+                      shared_rhs=args.shared_rhs)
 
 
 if __name__ == "__main__":
