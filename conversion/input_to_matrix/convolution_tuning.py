@@ -10,6 +10,7 @@ from merlin.compiler.placement.experiment import TrialUnavailable, compare_choic
 from merlin.contracts import load_design
 from merlin.infra.processes import run
 from merlin.oot.engines import Outcome, select
+from merlin.oot.engines.drivers.annotated_spike import EVIDENCE, REPORT, REPORT_SCHEMA, SCOPE, SCOPE_SCHEMA, TIMEOUT_RECEIPT
 from merlin.oot.grading import dispatch_commands, dispatch_trace, measurement, phase, rtlchecks
 from merlin.oot.repository.dispatch_checks import requirements, verify_program
 from merlin.runtime import abi
@@ -19,7 +20,30 @@ from merlin.runtime.toolchain import Tools
 from conversion.input_to_matrix.mixed import ROLLING_SCHEDULES, compile_mixed
 
 BASELINE = "direct_overlap"
+DRAINED_BASELINE = "direct"
+MASKED_WRITE_REFUSAL = "typed masked-write source epoch intersects unsupported external shared-cache service before full fence"
 SCHEMA = "gemmini.convolution_schedule_trials.v1"
+
+
+def _masked_write_refusal(report, timing, scope, directory):
+    """Recognize the pinned model's exact diagnostic without substituting on unknown failure."""
+    profile = timing["profile"]
+    features = report.get("feature_observation") or {}
+    return (
+        timing["timed_cycles"] is None
+        and profile.get("timing_complete") is False and profile.get("estimated_cycles") is None
+        and "timeout_s" not in profile and "timeout_receipt" not in profile
+        and not (directory / TIMEOUT_RECEIPT).exists()
+        and report.get("timing_complete") is False and report.get("estimated_cycles") is None
+        and report.get("unresolved") == profile.get("unresolved") == [MASKED_WRITE_REFUSAL]
+        and features.get("complete") is True and features.get("unresolved") == []
+        and type(features.get("scope_instructions")) is int and features["scope_instructions"] > 0
+        and profile.get("instructions") == features["scope_instructions"]
+        and scope.get("schema") == SCOPE_SCHEMA and scope.get("input_sha256") == scope["elf_sha256"]
+        and scope.get("occurrence") == features.get("window_index")
+        and scope == measurement.read(directory / SCOPE)
+        and scope.get("evidence_sha256") == sha256_file(directory / EVIDENCE)
+    )
 
 
 def _physical_dispatches(source, directory, mixed, needed, tools, timeout):
@@ -68,9 +92,10 @@ def _physical_dispatches(source, directory, mixed, needed, tools, timeout):
 def tune_mixed_convolution(source, design_path, destination, inputs, goldens, *, budget=2, repeats=2, timeout=90):
     """Compile, measure and confirm normal backends on one exact placed program.
 
-    The measured winner applies to this source, input and pinned warming/timing
-    scope. Call this during tuning with independent goldens. Explicit normal
-    compilation has no timing dependency.
+    Use independent goldens to tune this source and pinned warming/timing scope.
+    A complete, command-checked overlap replay with the known masked-write
+    refusal switches comparisons to its measured drained direct counterpart.
+    Explicit normal compilation has no timing dependency.
     """
     if type(budget) is not int or not 0 <= budget <= len(ROLLING_SCHEDULES) or type(repeats) is not int or repeats < 2:
         raise ValueError("bounded convolution tuning needs zero to two trials and at least two paired repeats")
@@ -99,15 +124,15 @@ def tune_mixed_convolution(source, design_path, destination, inputs, goldens, *,
     arms, refused, counters = {}, {}, {}
     scope_sha = None
 
-    for choice in (BASELINE, *ROLLING_SCHEDULES[:budget]):
+    def prepare(choice):
         directory = destination / choice
         mixed = compile_mixed(source, design_path, directory, convolution=choice, timeout=timeout)
         if mixed["input_sha256"] != source_sha or mixed["design_sha256"] != design.sha256:
             raise ValueError("convolution trial source or design changed during compilation")
-        if choice != BASELINE and not any(row["path"] == choice for row in mixed["dispatches"]):
+        if choice in ROLLING_SCHEDULES and not any(row["path"] == choice for row in mixed["dispatches"]):
             refused[choice] = [row["schedule_fallback"]["reason"] for row in mixed["dispatches"]
                                if "schedule_fallback" in row]
-            continue
+            return
         rows, proof_sha = _physical_dispatches(text, directory, mixed, needed, tools, timeout)
         elf = directory / "forward.elf"
         if error := tools.link([*harness_sources, directory / mixed["artifact"]], elf, host=True):
@@ -115,7 +140,7 @@ def tune_mixed_convolution(source, design_path, destination, inputs, goldens, *,
         arms[choice] = (directory, elf, mixed, rows, proof_sha)
         counters[choice] = 0
 
-    def measure(options):
+    def measure(options, *, check_domain_refusal=False):
         nonlocal scope_sha
         choice, = options
         directory, elf, mixed, rows, proof_sha = arms[choice]
@@ -123,28 +148,36 @@ def tune_mixed_convolution(source, design_path, destination, inputs, goldens, *,
         replay_dir = directory / f"trial-{counters[choice]}"
         replay = replay_elf(elf, design.name, tuple(engines), replay_dir, tools=tools, design=target, timeout_s=timeout)
         functional, timing = replay["runs"]
-        if any(row["engine_build"] != engines[row["engine"]] for row in replay["runs"]):
+        if (tuple(row["engine"] for row in replay["runs"]) != tuple(engines)
+                or any(row["engine_build"] != engines[row["engine"]] for row in replay["runs"])):
             raise ValueError("convolution trial timing or functional engine changed")
-        if (not functional["passed"] or not timing["passed"]
-                or not measurement.genuine_cycles(timing["timed_cycles"])):
-            raise TrialUnavailable(f"{choice} did not produce exact results and a complete timing sample")
-        timing_path = replay_dir / "spike-timing" / "spike-timing.json"
+        if functional["passed"] is not True or timing["passed"] is not True:
+            raise TrialUnavailable(f"{choice} did not produce exact results on both pinned engines")
+        timing_path = replay_dir / "spike-timing" / REPORT
+        if not timing_path.is_file():
+            raise TrialUnavailable(f"{choice} produced no timing report")
         report = measurement.read(timing_path)
         digest = replay["elf_sha256"]
         cycles = timing["timed_cycles"]
         scope = measurement.counter_scope(report)
-        if (report.get("elf_sha256") != digest or scope.get("elf_sha256") != digest
-                or report.get("timing_complete") is not True or report.get("execution_completed") is not True
-                or report.get("estimated_cycles") != cycles or not is_sha256(scope.get("scope_sha256"))
+        if (report.get("schema") != REPORT_SCHEMA or report.get("elf_sha256") != digest
+                or scope.get("elf_sha256") != digest or report.get("execution_completed") is not True
+                or report.get("functional_status") != "PASS" or report.get("raw_functional_exit_code") != 0
+                or not is_sha256(scope.get("scope_sha256")) or report.get("scope_sha256") != scope["scope_sha256"]
                 or report.get("model_sha256") != engines["spike-timing"]["sha256"]["model"]):
             raise TrialUnavailable(f"{choice} lacks complete ELF-bound counter evidence")
+        refusal = check_domain_refusal and _masked_write_refusal(report, timing, scope, timing_path.parent)
+        if not refusal and (report.get("timing_complete") is not True or report.get("estimated_cycles") != cycles
+                            or not measurement.genuine_cycles(cycles)):
+            raise TrialUnavailable(f"{choice} did not produce a complete timing sample")
         scope_sha = scope_sha or scope["scope_sha256"]
         if scope["scope_sha256"] != scope_sha:
             raise ValueError("convolution trial timing scope changed")
         outcome = Outcome(choice, "", {}, True, cycles=cycles, elf=elf, sha256=digest,
                           profile={"report": str(timing_path)})
         try:
-            calls = dispatch_trace.capture(outcome, rows, tools, design.name, target, timeout=timeout)
+            calls = (dispatch_trace.replay(outcome, scope, rows, tools, design.name, target, timeout=timeout)
+                     if refusal else dispatch_trace.capture(outcome, rows, tools, design.name, target, timeout=timeout))
             checks = {row["symbol"]: dispatch_commands.verify(design, protocol, row, contracts[row["index"]],
                                                               *calls[row["symbol"]]) for row in rows}
         except ValueError as error:
@@ -155,22 +188,53 @@ def tune_mixed_convolution(source, design_path, destination, inputs, goldens, *,
                 checks[dispatch["symbol"]]["fences"] != sum(ring["physical"]["fences"].values())
             ):
                 raise TrialUnavailable(f"{choice} executed a different number of fences from the checked plan")
-        return {"cycles": cycles, "elf_sha256": digest, "timing_sha256": sha256_file(timing_path),
-                "replay": (replay_dir / "elf-replay.json").relative_to(destination).as_posix(),
-                "program_schedule_lowering_sha256": proof_sha, "physical_dispatches": rows, "commands": checks}
+        receipt = {"cycles": cycles, "elf_sha256": digest, "timing_sha256": sha256_file(timing_path),
+                   "replay": (replay_dir / "elf-replay.json").relative_to(destination).as_posix(),
+                   "program_schedule_lowering_sha256": proof_sha, "physical_dispatches": rows, "commands": checks}
+        if refusal:
+            receipt["domain_refusal"] = MASKED_WRITE_REFUSAL
+        return receipt
 
-    # Establish fallback correctness even if every optimization is unavailable.
-    incumbent = measure([BASELINE])
-    search = {"class": "convolution", "sites": sorted(windows), "baseline": BASELINE,
+    baseline = BASELINE
+    prepare(baseline)
+    incumbent = measure([baseline], check_domain_refusal=True)
+    refused_baseline = None
+    if "domain_refusal" in incumbent:
+        refused_baseline = {"choice": baseline, **incumbent}
+        baseline = DRAINED_BASELINE
+        prepare(baseline)
+        _, _, previous, prior_ports, _ = arms[BASELINE]
+        _, _, drained, drained_ports, _ = arms[baseline]
+        if drained_ports != prior_ports:
+            raise ValueError("drained convolution baseline changed the physical dispatch ports")
+        overlap_binding = measurement.read(destination / BASELINE / previous["program_schedule_lowering"])
+        drained_binding = measurement.read(destination / baseline / drained["program_schedule_lowering"])
+        overlap_device = overlap_binding.pop("device_object_sha256")
+        drained_device = drained_binding.pop("device_object_sha256")
+        if drained_binding != overlap_binding or drained_device == overlap_device:
+            raise ValueError("drained baseline requires an identical host schedule and a distinct device object")
+        # Both checked host graphs were independently reconstructed from the same
+        # placed SSA, so matching port bindings also retain the window and readout.
+        if any(previous["dispatches"][index]["path"] != BASELINE or drained["dispatches"][index]["path"] != baseline
+               for index in windows):
+            raise ValueError("drained baseline requires matching direct convolution sites")
+        incumbent = measure([baseline])
+        refused_baseline["matching_host_graph_sha256"] = drained_binding["host_graph_sha256"]
+        refused_baseline["matching_program_schedule_sha256"] = drained_binding["program_schedule_sha256"]
+        del arms[BASELINE]
+    for choice in ROLLING_SCHEDULES[:budget]:
+        prepare(choice)
+    search = {"class": "convolution", "sites": sorted(windows), "baseline": baseline,
               "options": {choice: [choice] for choice in arms}, "complete_for_candidates": True}
-    selected, trials = compare_choices([search], [BASELINE], measure, budget, repeats)
+    selected, trials = compare_choices([search], [baseline], measure, budget, repeats)
     status = "budget_zero" if not budget else ("no_eligible_rolling" if refused and len(arms) == 1 else trials["status"])
     selected_path, _, mixed, _, _ = arms[selected[0]]
     result = {"schema": SCHEMA, "source_sha256": source_sha, "design_sha256": design.sha256,
               "parameters": [asdict(param) for param in params],
               "inputs_and_golden_sha256": sha256_file(destination / "capture.bin"),
               "engines": engines, "protocol": measurement.WARM_PROTOCOL, "scope_sha256": scope_sha,
-              "baseline": incumbent, "unavailable": refused, "trials": trials, "selected": selected[0], "status": status,
+              "baseline": {"choice": baseline, **incumbent}, "baseline_refusal": refused_baseline,
+              "unavailable": refused, "trials": trials, "selected": selected[0], "status": status,
               "artifact": (selected_path / mixed["artifact"]).relative_to(destination).as_posix(),
               "artifact_sha256": mixed["artifact_sha256"]}
     write_pretty_json(destination / "convolution-tuning.json", result)
