@@ -1,8 +1,11 @@
 """Schedule raw Gemmini tiles with optional scratchpad weight residency."""
 
+from io import StringIO
+
 from xdsl.context import Context
 from xdsl.dialects import builtin, func
 from xdsl.parser import Parser
+from xdsl.printer import Printer
 
 IDENTITY_SCALE = 0x3F800000
 FENCE = '    "gemmini_host.fence"() : () -> ()'
@@ -46,11 +49,19 @@ def convert(text: str, *, tile, catalog, dim, controls) -> str:
     module = Parser(ctx, text).parse_module()
     module.verify()
     unit = builtin.DictionaryAttr({"gemmini": builtin.StringAttr(catalog["design_sha256"])})
-    function, = module.body.block.ops
-    if (module.attributes.get("merlin.units", module.attributes.get("merlin_iface.units")) != unit
-            or not isinstance(function, func.FuncOp)
-            or function.sym_name.data != "forward" or len(function.body.blocks) != 1):
-        raise ValueError("the native Gemmini stage requires the pinned forward function")
+    functions = tuple(module.body.block.ops)
+    if (module.attributes.get("merlin.units", module.attributes.get("merlin_iface.units")) != unit or not functions
+            or any(not isinstance(function, func.FuncOp) or len(function.body.blocks) != 1 for function in functions)):
+        raise ValueError("the native Gemmini stage requires pinned single-block device functions")
+    reuse = module.attributes.get("merlin.tile_reuse", module.attributes.get("merlin_iface.tile_reuse",
+                                                                            builtin.ArrayAttr([])))
+    if reuse and (len(functions) != 1 or functions[0].sym_name.data != "forward"):
+        raise ValueError("residency requires the original single device entry")
+    bodies = [_lower_function(function, catalog, dim, controls, reuse) for function in functions]
+    return "\n".join(("builtin.module {", *bodies, "}")) + "\n"
+
+
+def _lower_function(function, catalog, dim, controls, reuse):
     block = function.body.block
     operations = list(block.ops)
     end = operations.pop()
@@ -63,8 +74,6 @@ def convert(text: str, *, tile, catalog, dim, controls) -> str:
         raise ValueError("raw Gemmini tiles take function arguments and return each result exactly once")
 
     retain = set()
-    reuse = module.attributes.get("merlin.tile_reuse", module.attributes.get("merlin_iface.tile_reuse",
-                                                                            builtin.ArrayAttr([])))
     for request in reuse:
         row = request.data
         producer, consumer = (row[key].value.data for key in ("producer", "consumer"))
@@ -75,7 +84,9 @@ def convert(text: str, *, tile, catalog, dim, controls) -> str:
         retain.add(consumer)
 
     abi = ", ".join(f"%p{i}: !llvm.ptr" for i in range(len(inputs) + len(outputs)))
-    lines = ["builtin.module {", f"  func.func @forward({abi}) {{", command(catalog, "flush"),
+    name = StringIO()
+    Printer(stream=name).print_symbol_name(function.sym_name)
+    lines = [f"  func.func {name.getvalue()}({abi}) {{", command(catalog, "flush"),
              command(catalog, "config_execute", rs1_dataflow=1, rs1_a_stride=1,
                      rs1_accumulator_scale_bits=IDENTITY_SCALE, rs2_c_stride=1),
              command(catalog, "config_load", rs1_pixel_repeats=1, rs1_block_stride=dim,
@@ -85,4 +96,4 @@ def convert(text: str, *, tile, catalog, dim, controls) -> str:
         lhs, rhs = (inputs[value] for value in op.operands)
         lines.extend(schedule(catalog, dim, controls, lhs, rhs, outputs[op.results[0]], index in retain))
         lines.append(FENCE)
-    return "\n".join((*lines, "    func.return", "  }", "}")) + "\n"
+    return "\n".join((*lines, "    func.return", "  }"))

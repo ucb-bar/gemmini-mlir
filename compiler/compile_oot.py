@@ -11,6 +11,37 @@ from xdsl.parser import Parser
 
 from merlin.common.digest import is_sha256, sha256_file
 
+
+def _program(source, context):
+    from merlin.contracts import load_design
+    from merlin.oot.placement import PlacedProgram
+
+    program = PlacedProgram(source, load_design(context["designs"]["gemmini"]))
+    if context["program_schedule"] != program.schedule.record():
+        raise ValueError("compile context must bind the actual placed schedule")
+    return program
+
+
+def _symbols(program):
+    return {str(row["index"]): f"gemmini_device_{row['index']}" for row in program.contracts()}
+
+
+def program_tiles(source, context, tile, raw_dispatch_mappings):
+    from merlin.oot.repository.tile_import import import_program_tiles
+
+    program = _program(source, context)
+    return import_program_tiles(program, tile, raw_dispatch_mappings, _symbols(program).values())
+
+
+def host_graph(source, context):
+    program = _program(source, context)
+    symbols = _symbols(program)
+    for index, symbol in symbols.items():
+        program.bind(int(index), symbol)
+    host, required = program.host_graph()
+    return host, required, symbols
+
+
 def finalize(source, destination, record, *, package):
     if not (request_path := os.environ.get("MERLIN_DISPATCH_SELECTION")):
         return

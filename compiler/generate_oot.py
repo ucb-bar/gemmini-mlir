@@ -9,8 +9,10 @@ from merlin.contracts.dialects.virtual import virtual_tile_signatures
 from merlin.oot.repository.scaffold import create
 
 
-def generate(design_path, destination, *, placed=True):
+def generate(design_path, destination, *, placed=True, whole_program=False):
     design = load_design(design_path)
+    if whole_program and not placed:
+        raise ValueError("whole-program compilation requires standard placed MLIR")
     signature = virtual_tile_signatures(design).get("matmul")
     if (design.name != "gemmini" or signature is None or signature.mnk != (16, 16, 16)
             or (signature.element, signature.result, signature.transposed) != ("i8", "i32", False)):
@@ -34,7 +36,9 @@ def generate(design_path, destination, *, placed=True):
             values[f"{field['register']}_{field['field']}"] = value
         controls[role] = values
     create(destination, target=design.name, flavor="xdsl", levels=None, design=design_path,
-           input="merlin.placed" if placed else "merlin_iface", accepts=("dispatch",))
+           input="merlin.placed" if placed else "merlin_iface", accepts=("dispatch",),
+           host_compilation="merlin" if whole_program else "backend", outlined_dispatches=whole_program,
+           tile_mappings=("matmul",))
     (destination / "compiler-provider.json").write_text(json.dumps({
         "schema": "merlin.oot.compiler_provider.v1", "target": design.name,
     }, indent=2) + "\n")
@@ -64,6 +68,29 @@ def convert(text):
 def finalize(source, destination, record):
     record_trial(source, destination, record, package=__package__.partition(".")[0])
 ''')
+    if whole_program:
+        manifest = destination / "merlin-oot.json"
+        config = json.loads(manifest.read_text())
+        config.pop("tile_mappings")
+        config["accepts"].remove("dispatch_tile")
+        manifest.write_text(json.dumps(config, indent=2) + "\n")
+        (destination / "conversion/input_to_tile/__init__.py").write_text('''"""Project the original program's verified raw sites into target tile functions."""
+
+from compiler.compile_oot import program_tiles
+from ...dialect.tile.tile import Tile
+
+
+def convert_with_context(text, context):
+    return program_tiles(text, context, Tile, ("matmul",))
+''')
+        with (destination / "conversion/isa_to_llvm/__init__.py").open("a") as stage:
+            stage.write('''
+
+def host_graph_with_context(source, device_llvm, context):
+    from compiler.compile_oot import host_graph
+
+    return host_graph(source, context)
+''')
     return destination
 
 
@@ -74,8 +101,9 @@ def main():
     boundary = parser.add_mutually_exclusive_group()
     boundary.add_argument("--outlined-dispatches", dest="placed", action="store_true", default=True)
     boundary.add_argument("--legacy-dispatches", dest="placed", action="store_false")
+    parser.add_argument("--whole-program", action="store_true", help="use Merlin's host ABI around independent raw DIM16 calls")
     args = parser.parse_args()
-    print(generate(args.design, args.out, placed=args.placed))
+    print(generate(args.design, args.out, placed=args.placed, whole_program=args.whole_program))
 
 
 if __name__ == "__main__":

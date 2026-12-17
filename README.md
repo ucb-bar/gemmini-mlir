@@ -164,3 +164,12 @@ The output includes the dispatch search, the native object, and verified
 standard MLIR with private `func.func` definitions and `func.call` sites
 carrying placement metadata. Use `--legacy-dispatches` or
 `--structured-dispatches` to replay archived formats.
+## Compiling a placed program with independent raw device calls
+
+Pass `--whole-program` to `python -m compiler.generate_oot` when the provider
+will receive outlined standard MLIR containing host operations and raw DIM16
+device sites. The generated repository projects the checked sites into named
+tile functions, lowers them through ISA and LLVM, and returns the canonical
+host graph to Merlin for assembly. The host retains its original control flow.
+This mode requires materialized results and independent calls. Use the original
+raw tile entry for explicit scratchpad residency between tiles.
