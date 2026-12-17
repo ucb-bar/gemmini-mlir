@@ -111,6 +111,7 @@ def run(spec, destination, timeout):
         "stride1-raw": (1, 6, 18, 5, 17, 3, 1, 1, False),
         "pointwise-fallback": (1, 6, 18, 5, 17, 1, 1, 0, True),
         "pointwise-batch-boundary": (2, 3, 5, 17, 9, 1, 1, 0, False),
+        "pointwise-spatial-gather": (1, 7, 9, 5, 17, 1, 2, 1, True),
     }
     results = {
         name: run_case(spec, destination / name, geometry=geometry, plan=plan, design=design, tools=tools, timeout=timeout)

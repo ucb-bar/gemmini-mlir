@@ -52,7 +52,8 @@ def emit(conv, design, mapping, symbol, *, drain=True, fused=False):
     positions = batch * prod(window.output_spatial)
     view = pointwise_dense_view(window, filters, output_shape=(positions, filters)) if drain else None
     # The counted sender increments its signed index by a whole tile at the tail.
-    if view is not None and positions + dim < 1 << 31:
+    last_increment = (positions + dim - 1) // dim * dim
+    if view is not None and last_increment < 1 << 31:
         # The underlying ABI already passes contiguous NHWC, HWIO and positions-by-filters.
         # Sweep the same physical buffers as one row so a tile can cross image-row boundaries.
         batch, height, width = 1, 1, positions

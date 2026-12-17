@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from conversion.input_to_matrix import rolling_conv
+from conversion.input_to_matrix import direct_conv, rolling_conv
 from merlin.common.digest import sha256_text
 from merlin.common.paths import repo_root
 from merlin.compiler.discovery.convolution_window import fits_index_width
@@ -21,6 +21,26 @@ def design():
 def convolution(shape, kernel=(3, 3), stride=(2, 2), pad=(1, 1, 1, 1)):
     window = Window2D(shape, kernel, stride, padding=pad)
     return SimpleNamespace(window=window, filters=19, fits_index_width=lambda bits: fits_index_width(window, 19, bits))
+
+
+def test_pointwise_staging_keeps_non_dense_indexing_and_native_index_limits(design):
+    for stride, pad in (
+        ((2, 2), (0, 0, 0, 0)),
+        ((1, 1), (1, 0, 0, 0)),
+    ):
+        conv = convolution((2, 3, 5, 17), kernel=(1, 1), stride=stride, pad=pad)
+        source, view = direct_conv.emit(conv, design, "matmul", "dispatch")
+        assert view is None
+        assert "B = 2, H = 3, W = 5" in source
+
+    # All actual byte offsets fit in signed int. Only the extra full-tile
+    # increment would overflow if the physical row loop collapsed this window.
+    window = Window2D((1, 2, 2**30 - 1, 1), (1, 1))
+    conv = SimpleNamespace(window=window, filters=1, fits_index_width=lambda bits: fits_index_width(window, 1, bits))
+    assert conv.fits_index_width(32)
+    source, view = direct_conv.emit(conv, design, "matmul", "dispatch")
+    assert view is None
+    assert "H = 2, W = 1073741823" in source
 
 
 def test_counts_checked_frontier_and_disjoint_buffers(design):
