@@ -324,7 +324,28 @@ def main():
                           help="replay the historical dispatch format with --plan")
     parser.add_argument("--plan", type=Path, help="compile a capture bundle with a reusable Merlin plan")
     parser.add_argument("--convolution", choices=CONVOLUTION_SCHEDULES, default="im2col")
+    parser.add_argument("--tune-convolution", nargs=2, metavar=("INPUTS_NPZ", "GOLDENS_NPZ"), type=Path,
+                        help="compare schedules on placed MLIR with independent arrays keyed by ABI order")
     args = parser.parse_args()
+    if args.tune_convolution:
+        if (args.plan is not None or args.facts is not None or args.convolution != "im2col"
+                or args.shared_rhs != "stream" or args.schedule != SCHEDULES[0]):
+            parser.error("convolution tuning takes one placed program and chooses its own schedule")
+        from numpy import load
+
+        from conversion.input_to_matrix.convolution_tuning import tune_mixed_convolution
+
+        def arrays(archive):
+            with load(archive, allow_pickle=False) as source:
+                keys = [f"arr_{index}" for index in range(len(source.files))]
+                if set(keys) != set(source.files):
+                    raise ValueError("tuning archives must store sequential arrays arr_0, arr_1, … in ABI order")
+                return [source[key] for key in keys]
+
+        inputs, goldens = (arrays(path) for path in args.tune_convolution)
+        result = tune_mixed_convolution(args.input, args.design, args.out, inputs, goldens)
+        print(args.out / result["artifact"])
+        return
     if (args.structured_dispatches or args.outlined_dispatches is not None) and args.plan is None:
         parser.error("select a dispatch format with --plan")
     if args.plan is not None:

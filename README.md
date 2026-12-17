@@ -88,6 +88,23 @@ strided source geometry and the space required by the original weight panel.
 Every consumer still fences before reusing accumulator rows. Selection is
 explicit because cycle benefits differ by geometry.
 
+To select empirically for a new placed program, supply independent PyTorch
+input and golden arrays in ABI order:
+
+```sh
+python -m conversion.input_to_matrix.mixed interface.mlir --design "$MERLIN_DESIGN" \
+  --tune-convolution inputs.npz goldens.npz --out out/window-tuning
+```
+
+The command compares the direct-overlap baseline with each admitted rolling
+schedule, repeats the trials in alternating order and confirms a proposed
+winner in fresh paired runs. The report links the ordinary compiler artifact,
+input and golden digest, pinned simulators, counter scope and command checks.
+Unsupported or unmeasured schedules leave the baseline selected unless a
+different schedule completes a successful comparison and confirmation. The
+measured result applies to one placed program and timing scope. Compilation
+with an explicit schedule remains independent of timing.
+
 From the Merlin checkout, run the paired PyTorch and Gemmini execution with
 a Python environment providing PyTorch, model2MLIR and `z3-solver`:
 
