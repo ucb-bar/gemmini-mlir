@@ -100,6 +100,10 @@ The command compares the direct-overlap baseline with each admitted rolling
 schedule, repeats the trials in alternating order and confirms a proposed
 winner in fresh paired runs. The report links the ordinary compiler artifact,
 input and golden digest, pinned simulators, counter scope and command checks.
+The command check uses the physical buffers of the verified native call. For
+example, a captured NCHW input and OIHW weights are transposed to NHWC and HWIO
+before the call. The tuner rechecks that host graph and its symbol bindings
+against the placed program, and records the proof and physical port shapes.
 Unsupported or unmeasured schedules leave the baseline selected unless a
 different schedule completes a successful comparison and confirmation. The
 measured result applies to one placed program and timing scope. Compilation

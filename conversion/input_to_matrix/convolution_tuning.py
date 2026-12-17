@@ -2,12 +2,16 @@
 
 from dataclasses import asdict
 
+from xdsl.dialects import bufferization, func, memref
+
 from merlin.common.digest import is_sha256, sha256_file, write_pretty_json
+from merlin.compiler.frontend import ir
 from merlin.compiler.placement.experiment import TrialUnavailable, compare_choices
 from merlin.contracts import load_design
+from merlin.infra.processes import run
 from merlin.oot.engines import Outcome, select
 from merlin.oot.grading import dispatch_commands, dispatch_trace, measurement, phase, rtlchecks
-from merlin.oot.repository.dispatch_checks import requirements
+from merlin.oot.repository.dispatch_checks import requirements, verify_program
 from merlin.runtime import abi
 from merlin.runtime.elf import replay_elf
 from merlin.runtime.toolchain import Tools
@@ -18,8 +22,47 @@ BASELINE = "direct_overlap"
 SCHEMA = "gemmini.convolution_schedule_trials.v1"
 
 
-def _ports(values):
-    return [{"element": str(typ.element_type), "shape": list(typ.get_shape())} for typ, *_ in values]
+def _physical_dispatches(source, directory, mixed, needed, tools, timeout):
+    """Recover physical trace ports from a rechecked host graph and device object."""
+    if mixed.get("program_schedule_lowering") != "program-schedule-lowering.json":
+        raise ValueError("convolution timing requires a checked native program schedule")
+    proof_path = directory / "program-schedule-lowering.json"
+    proof = measurement.read(proof_path)
+    artifact = directory / "forward.o"
+    device = directory / "dispatches.o"
+    device_sha = sha256_file(device)
+    if (mixed.get("artifact") != artifact.name or mixed.get("artifact_sha256") != sha256_file(artifact)
+            or proof.get("device_object_sha256") != device_sha):
+        raise ValueError("convolution timing objects differ from the checked dispatch lowering")
+    nm = tools.bin / f"{tools.cc.name.removesuffix('-gcc')}-nm"
+
+    def defined(path):
+        table = run([nm, "--defined-only", "--format=posix", path], timeout=timeout)
+        return {fields[0] for line in table.output.splitlines()
+                if len(fields := line.split()) >= 2 and fields[1].lower() == "t"}
+
+    symbols = {str(index): dispatch["symbol"] for index, dispatch in enumerate(mixed["dispatches"])}
+    host = (directory / "host.graph.mlir").read_text()
+    checked = verify_program(source, host, symbols, device_symbols=defined(device) & defined(artifact))
+    if checked | {"device_object_sha256": device_sha} != proof:
+        raise ValueError("native convolution program schedule differs from the compiled proof")
+
+    module = ir.parse(host, dialects=(bufferization.Bufferization, memref.MemRef))
+    calls = {op.callee.root_reference.data: op for op in ir.entry_function(module).body.block.ops
+             if isinstance(op, func.CallOp)}
+    rows = []
+    for index, (inputs, outputs, *_rest) in needed.items():
+        symbol = symbols[str(index)]
+        ports = []
+        for value, (logical, *_layout) in zip(calls[symbol].operands, inputs + outputs, strict=True):
+            physical = value.type
+            if (not isinstance(physical, memref.MemRefType)
+                    or physical != memref.MemRefType(logical.element_type, physical.get_shape())
+                    or min(physical.get_shape(), default=0) < 1):
+                raise ValueError("convolution trace requires static dense call buffers")
+            ports.append({"element": str(physical.element_type), "shape": list(physical.get_shape())})
+        rows.append({"index": index, "symbol": symbol, "inputs": ports[:len(inputs)], "outputs": ports[len(inputs):]})
+    return rows, sha256_file(proof_path)
 
 
 def tune_mixed_convolution(source, design_path, destination, inputs, goldens, *, budget=2, repeats=2, timeout=90):
@@ -33,6 +76,10 @@ def tune_mixed_convolution(source, design_path, destination, inputs, goldens, *,
         raise ValueError("bounded convolution tuning needs zero to two trials and at least two paired repeats")
     source_sha = sha256_file(source)
     text = source.read_text()
+    from merlin.compiler.placement.outlined import UNITS
+
+    if UNITS not in ir.parse(text).attributes:
+        raise ValueError("convolution tuning requires standard placed MLIR with a checked native program schedule")
     contracts = {}
     needed = requirements(text, contracts=contracts)
     windows = {index for index, row in contracts.items() if row.get("window")}
@@ -61,16 +108,17 @@ def tune_mixed_convolution(source, design_path, destination, inputs, goldens, *,
             refused[choice] = [row["schedule_fallback"]["reason"] for row in mixed["dispatches"]
                                if "schedule_fallback" in row]
             continue
+        rows, proof_sha = _physical_dispatches(text, directory, mixed, needed, tools, timeout)
         elf = directory / "forward.elf"
         if error := tools.link([*harness_sources, directory / mixed["artifact"]], elf, host=True):
             raise ValueError(f"{choice} could not be linked: {error}")
-        arms[choice] = (directory, elf, mixed)
+        arms[choice] = (directory, elf, mixed, rows, proof_sha)
         counters[choice] = 0
 
     def measure(options):
         nonlocal scope_sha
         choice, = options
-        directory, elf, mixed = arms[choice]
+        directory, elf, mixed, rows, proof_sha = arms[choice]
         counters[choice] += 1
         replay_dir = directory / f"trial-{counters[choice]}"
         replay = replay_elf(elf, design.name, tuple(engines), replay_dir, tools=tools, design=target, timeout_s=timeout)
@@ -93,8 +141,6 @@ def tune_mixed_convolution(source, design_path, destination, inputs, goldens, *,
         scope_sha = scope_sha or scope["scope_sha256"]
         if scope["scope_sha256"] != scope_sha:
             raise ValueError("convolution trial timing scope changed")
-        rows = [{"index": index, "symbol": mixed["dispatches"][index]["symbol"],
-                 "inputs": _ports(ports[0]), "outputs": _ports(ports[1])} for index, ports in needed.items()]
         outcome = Outcome(choice, "", {}, True, cycles=cycles, elf=elf, sha256=digest,
                           profile={"report": str(timing_path)})
         try:
@@ -111,7 +157,7 @@ def tune_mixed_convolution(source, design_path, destination, inputs, goldens, *,
                 raise TrialUnavailable(f"{choice} executed a different number of fences from the checked plan")
         return {"cycles": cycles, "elf_sha256": digest, "timing_sha256": sha256_file(timing_path),
                 "replay": (replay_dir / "elf-replay.json").relative_to(destination).as_posix(),
-                "commands": checks}
+                "program_schedule_lowering_sha256": proof_sha, "physical_dispatches": rows, "commands": checks}
 
     # Establish fallback correctness even if every optimization is unavailable.
     incumbent = measure([BASELINE])
@@ -119,7 +165,7 @@ def tune_mixed_convolution(source, design_path, destination, inputs, goldens, *,
               "options": {choice: [choice] for choice in arms}, "complete_for_candidates": True}
     selected, trials = compare_choices([search], [BASELINE], measure, budget, repeats)
     status = "budget_zero" if not budget else ("no_eligible_rolling" if refused and len(arms) == 1 else trials["status"])
-    selected_path, _, mixed = arms[selected[0]]
+    selected_path, _, mixed, _, _ = arms[selected[0]]
     result = {"schema": SCHEMA, "source_sha256": source_sha, "design_sha256": design.sha256,
               "parameters": [asdict(param) for param in params],
               "inputs_and_golden_sha256": sha256_file(destination / "capture.bin"),
