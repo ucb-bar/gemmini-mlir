@@ -17,7 +17,7 @@ def _unused_tensor_extension(op):
     )
 
 
-SCHEDULES = ("stream_tiles", "retain_weights")
+SCHEDULES = ("stream_tiles", "retain_weights", "stream_tiles_drained")
 
 
 def lower(text, design, *, schedule="stream_tiles"):
@@ -90,6 +90,12 @@ def emit(m, k, n, design, mapping, *, schedule="stream_tiles", parameters=None, 
         capacity = design.memory(row["result_storage"])["rows"]
         if ((m + tile_m - 1) // tile_m) * tile_m > capacity:
             raise ValueError("all live output row tiles exceed accumulator capacity")
+    drained = schedule == "stream_tiles_drained"
+    if drained:
+        programming = design.software.get("programming", {})
+        if (programming.get("hazard_policy") != "hardware_reservation_station"
+                or programming.get("completion", {}).get("buffers") != "platform_host_visibility"):
+            raise ValueError("tile drains require Gemmini reservation-station ordering and host-visible completion")
     replacements = {
         "M_SIZE": m,
         "N_SIZE": n,
@@ -106,6 +112,8 @@ def emit(m, k, n, design, mapping, *, schedule="stream_tiles", parameters=None, 
         "READ_FULL": 0 if scaled else 1,
         "STORE_SCALE": float(params.get("scale", 1)).hex() + "f",
         "ACTIVATION": "RELU" if params.get("relu") else "NO_ACTIVATION",
+        "TILE_DRAIN": "\n            gemmini_fence();" if drained else "",
+        "FINAL_DRAIN": "" if drained else "    gemmini_fence();\n",
     }
     source = RETAIN_WEIGHTS if schedule == "retain_weights" else SOURCE
     for key in (
@@ -116,6 +124,8 @@ def emit(m, k, n, design, mapping, *, schedule="stream_tiles", parameters=None, 
         "READ_FULL",
         "STORE_SCALE",
         "ACTIVATION",
+        "TILE_DRAIN",
+        "FINAL_DRAIN",
         "RESULT_T",
         "M_SIZE",
         "N_SIZE",
@@ -161,11 +171,10 @@ void run(const elem_t a[@M_SIZE@][@K_SIZE@], const elem_t b[@K_SIZE@][@N_SIZE@],
                 gemmini_extended_preload(DIM, dst, cols, depth, cols, rows);
                 gemmini_extended_compute_preloaded(0, GARBAGE_ADDR, depth, rows, DIM, DIM);
             }
-            gemmini_extended_mvout(&c[i][j], (1u << 31) | ((uint32_t)@READ_FULL@ << 29), cols, rows);
+            gemmini_extended_mvout(&c[i][j], (1u << 31) | ((uint32_t)@READ_FULL@ << 29), cols, rows);@TILE_DRAIN@
         }
     }
-    gemmini_fence();
-}
+@FINAL_DRAIN@}
 """
 
 

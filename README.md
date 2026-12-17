@@ -60,6 +60,14 @@ shared-KV placement packs each group's query rows into one plane. The optional
 when the accumulator can hold every live output row tile. Compare it with
 `stream_tiles` using the same capture and timing engine.
 
+Use `--schedule stream_tiles_drained` to wait after every raw matrix tile
+writeback before issuing subsequent loads or stores. It keeps the same tile
+traversal, DMA ranges, and output ABI as `stream_tiles`. Each tile has a full
+completion fence, including the last one. This selection is available for
+materialized convolution products as well. It provides a conservative
+comparison when a timing provider cannot model overlapping masked writes
+and other cache requests.
+
 For placed shared-weight groups with raw INT32 outputs, `--shared-rhs panels`
 uses Merlin's checked full-K weight panels. The compiler derives their width
 from the scratchpad budget and keeps the original host tensor strides. Each

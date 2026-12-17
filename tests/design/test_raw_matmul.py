@@ -19,6 +19,30 @@ from merlin.testgen.workload import write_workload
 BACKEND = Path(__file__).resolve().parents[2]
 
 
+def test_drained_schedule_changes_only_completion():
+    from types import SimpleNamespace
+
+    from conversion.input_to_matrix.raw_matmul import emit
+
+    design = SimpleNamespace(software={
+        "programming": {
+            "hazard_policy": "hardware_reservation_station",
+            "completion": {"buffers": "platform_host_visibility"},
+        },
+    })
+    for parameters in ({}, {"bias_argument": 2, "scale": 0.5, "relu": True}, {"batch": 2}):
+        stream = emit(19, 17, 437, design, "matmul", parameters=parameters)
+        drained = emit(19, 17, 437, design, "matmul", parameters=parameters, schedule="stream_tiles_drained")
+        assert drained.count("gemmini_fence();") == 1
+        before_fence, _ = drained.split("gemmini_fence();")
+        assert before_fence.rstrip().splitlines()[-1].lstrip().startswith("gemmini_extended_mvout(")
+        assert (drained.replace("            gemmini_fence();\n", "")
+                == stream.replace("    gemmini_fence();\n", ""))
+    design.software["programming"]["completion"]["buffers"] = "local_retirement"
+    with pytest.raises(ValueError, match="host-visible completion"):
+        emit(19, 17, 437, design, "matmul", schedule="stream_tiles_drained")
+
+
 def array_literal(array):
     if array.ndim == 1:
         return "{" + ",".join(map(str, array)) + "}"
