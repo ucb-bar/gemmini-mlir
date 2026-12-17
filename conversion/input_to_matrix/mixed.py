@@ -102,7 +102,7 @@ def _product(dispatch, design, placed=None):
 
 
 def compile_mixed(source, design_path, destination, *, schedule="stream_tiles", convolution="im2col",
-                  shared_rhs="stream", facts=None, timeout=300):
+                  shared_rhs="stream", facts=None, timeout=300, convolution_policy=None):
     """Emit one host object and device routines from the pinned interface."""
     design = load_design(design_path)
     source_text = source.read_text()
@@ -132,6 +132,8 @@ def compile_mixed(source, design_path, destination, *, schedule="stream_tiles", 
         row.schedule == "direct_convolution" for row in placed_calls.values()
     ):
         raise ValueError(f"{convolution} requires a checked direct convolution in standard placed MLIR")
+    if convolution_policy is not None and (placed_program is None or convolution not in ("direct", "direct_overlap")):
+        raise ValueError("a convolution policy requires placed MLIR and a direct baseline")
     mapping = design.software["mappings"].get("matmul", {})
     if (design.name != "gemmini" or mapping.get("tile") != [16, 16, 16] or mapping["transpose_weights"]
             or design.memory(mapping["operand_storage"])["rows"] < 32):
@@ -202,21 +204,33 @@ def compile_mixed(source, design_path, destination, *, schedule="stream_tiles", 
                       and interface.op_name(op.regions[0].block.first_op) != interface.CONV2D)
             fused = window.epilogue(conv, op) if legacy and not params else None
             path = "direct_overlap" if convolution == "direct_overlap" else "direct"
-            if convolution in ROLLING_SCHEDULES:
+            preference = convolution
+            if convolution_policy is not None:
+                from conversion.input_to_matrix.convolution_policy import select
+
+                preference = select(convolution_policy, design, conv, mapping_name, narrowed=narrowed,
+                                    baseline=convolution, legal=ROLLING_SCHEDULES)
+            if preference in ROLLING_SCHEDULES:
                 source_identity = sha256_text(ir.print_custom(placed.function))
                 try:
                     routine, rolling_ir, receipt = rolling_conv.emit(
                         conv, design, mapping_name, symbol, source_identity, fused=narrowed,
-                        group_rows=convolution == "rolling_grouped",
+                        group_rows=preference == "rolling_grouped",
                     )
                 except rolling_conv.RollingUnavailable as error:
-                    specialization = {"schedule_fallback": {"requested": convolution, "reason": str(error)}}
+                    specialization = {"schedule_fallback": {"requested": preference, "reason": str(error)}}
                 else:
                     routines[symbol] = routine
                     artifact_name = f"rolling-{len(dispatches)}.mlir"
                     (destination / artifact_name).write_text(rolling_ir)
                     specialization = {"rolling_window": {**receipt, "artifact": artifact_name}}
-                    path = convolution
+                    path = preference
+            if convolution_policy is not None:
+                from merlin.common.digest import canonical_sha256
+
+                specialization["convolution_policy"] = {
+                    "sha256": canonical_sha256(convolution_policy), "preferred": preference, "realized": path,
+                }
             if path not in ROLLING_SCHEDULES:
                 routines[symbol], view = direct_conv.emit(
                     conv, design, mapping_name, symbol, drain=path == "direct",
@@ -294,7 +308,7 @@ def compile_mixed(source, design_path, destination, *, schedule="stream_tiles", 
 
 def compile_bundle(bundle, design_path, destination, plan, *, schedule="stream_tiles", convolution="im2col",
                    structured_dispatches=False,
-                   outlined_dispatches=None, shared_rhs="stream", facts=None):
+                   outlined_dispatches=None, shared_rhs="stream", facts=None, convolution_policy=None):
     """Apply one checked compiler plan to a PyTorch capture and emit RV64 objects."""
     from merlin.compiler.pipeline import load_plan, lower, write
     from merlin.oot.repository.hooks import production_plan_problem
@@ -309,7 +323,7 @@ def compile_bundle(bundle, design_path, destination, plan, *, schedule="stream_t
     for program in programs:
         directory = destination / program.name
         compile_mixed(directory / "interface.mlir", design_path, directory / "native", schedule=schedule,
-                      convolution=convolution, shared_rhs=shared_rhs, facts=facts)
+                      convolution=convolution, shared_rhs=shared_rhs, facts=facts, convolution_policy=convolution_policy)
     return programs
 
 
@@ -330,11 +344,17 @@ def main():
                           help="replay the historical dispatch format with --plan")
     parser.add_argument("--plan", type=Path, help="compile a capture bundle with a reusable Merlin plan")
     parser.add_argument("--convolution", choices=CONVOLUTION_SCHEDULES, default="im2col")
+    parser.add_argument("--convolution-policy", type=Path, help="frozen preferences for verified convolution windows")
     parser.add_argument("--tune-convolution", nargs=2, metavar=("INPUTS_NPZ", "GOLDENS_NPZ"), type=Path,
                         help="compare schedules on placed MLIR with independent arrays keyed by ABI order")
     args = parser.parse_args()
+    policy = None
+    if args.convolution_policy:
+        from merlin.oot.grading.measurement import read
+
+        policy = read(args.convolution_policy)
     if args.tune_convolution:
-        if (args.plan is not None or args.facts is not None or args.convolution != "im2col"
+        if (policy is not None or args.plan is not None or args.facts is not None or args.convolution != "im2col"
                 or args.shared_rhs != "stream" or args.schedule != SCHEDULES[0]):
             parser.error("convolution tuning takes one placed program and chooses its own schedule")
         from numpy import load
@@ -358,10 +378,10 @@ def main():
         compile_bundle(args.input, args.design, args.out, args.plan, schedule=args.schedule,
                        convolution=args.convolution,
                        structured_dispatches=args.structured_dispatches, outlined_dispatches=args.outlined_dispatches,
-                       shared_rhs=args.shared_rhs, facts=args.facts)
+                       shared_rhs=args.shared_rhs, facts=args.facts, convolution_policy=policy)
     else:
         compile_mixed(args.input, args.design, args.out, schedule=args.schedule, convolution=args.convolution,
-                      shared_rhs=args.shared_rhs, facts=args.facts)
+                      shared_rhs=args.shared_rhs, facts=args.facts, convolution_policy=policy)
 
 
 if __name__ == "__main__":

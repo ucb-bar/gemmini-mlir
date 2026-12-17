@@ -4,7 +4,7 @@ from dataclasses import asdict
 
 from xdsl.dialects import bufferization, func, memref
 
-from merlin.common.digest import is_sha256, sha256_file, write_pretty_json
+from merlin.common.digest import canonical_sha256, is_sha256, sha256_file, write_pretty_json
 from merlin.compiler.frontend import ir
 from merlin.compiler.placement.experiment import TrialUnavailable, compare_choices
 from merlin.contracts import load_design
@@ -237,5 +237,20 @@ def tune_mixed_convolution(source, design_path, destination, inputs, goldens, *,
               "unavailable": refused, "trials": trials, "selected": selected[0], "status": status,
               "artifact": (selected_path / mixed["artifact"]).relative_to(destination).as_posix(),
               "artifact_sha256": mixed["artifact_sha256"]}
+    if len(windows) == 1:
+        from conversion.input_to_matrix.convolution_policy import features, identity
+        from merlin.oot.placement import PlacedProgram
+
+        index, = windows
+        dispatch = PlacedProgram(text, design).dispatches[index]
+        result["policy_sample"] = {
+            "identity": identity(design),
+            "profile": features(dispatch.window(), design, dispatch.mapping,
+                                narrowed=any(readout["scale"] is not None
+                                             for readout in contracts[index]["readouts"])),
+            "runner": canonical_sha256([engines, measurement.WARM_PROTOCOL, scope_sha]),
+            "capture": result["inputs_and_golden_sha256"], "baseline": baseline,
+            "trials": trials, "selected": selected[0],
+        }
     write_pretty_json(destination / "convolution-tuning.json", result)
     return result
