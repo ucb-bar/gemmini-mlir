@@ -79,6 +79,8 @@ The plan requires vertical tap reuse, one bank for the ring and disjoint storage
 for a complete weight panel. The compiler verifies `rolling-*.mlir` with
 Merlin's Z3-dependent checker, fences before consuming and recycling the ring,
 and records the physical buffers and proof in `mixed.json`.
+Windows without a viable ring use the fenced direct schedule and record the
+reason under `schedule_fallback`. Invalid proof or source binding fails compilation.
 
 From the Merlin checkout, run the paired PyTorch and Gemmini execution with
 a Python environment providing PyTorch, model2MLIR and `z3-solver`:

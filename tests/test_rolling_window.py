@@ -43,7 +43,7 @@ def test_counts_checked_frontier_and_disjoint_buffers(design):
     ((1, 7, 2500, 80), (3, 3), (1, 1), "does not fit one scratchpad bank"),
 ])
 def test_refuses_non_reusing_or_oversized_window(design, shape, kernel, stride, message):
-    with pytest.raises(ValueError, match=message):
+    with pytest.raises(rolling_conv.RollingUnavailable, match=message):
         rolling_conv.emit(convolution(shape, kernel, stride), design, "matmul", "dispatch", "a" * 64)
 
 
@@ -60,6 +60,6 @@ def test_refuses_incompatible_strided_mesh_encoding(design):
                             if field["name"] == "a_stride":
                                 field["offset"] += 1
                                 field["width"] -= 1
-    with pytest.raises(ValueError) as refused:
+    with pytest.raises(rolling_conv.RollingUnavailable) as refused:
         rolling_conv.emit(convolution((2, 7, 33, 17)), replace(design, isa=isa), "matmul", "dispatch", "a" * 64)
     assert "CONFIG.execute.rs1.a_stride" in str(refused.value)

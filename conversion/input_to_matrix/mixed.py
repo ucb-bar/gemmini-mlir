@@ -7,7 +7,7 @@ from pathlib import Path
 from xdsl.dialects import builtin
 from xdsl.rewriter import Rewriter
 
-from conversion.input_to_matrix import direct_conv, shared, window
+from conversion.input_to_matrix import direct_conv, rolling_conv, shared, window
 from conversion.input_to_matrix.raw_matmul import SCHEDULES, emit
 from merlin.common.digest import sha256_file, sha256_text, write_pretty_json
 from merlin.compiler import interface
@@ -194,24 +194,26 @@ def compile_mixed(source, design_path, destination, *, schedule="stream_tiles", 
             legacy = (placed is None and "body" not in attrs
                       and interface.op_name(op.regions[0].block.first_op) != interface.CONV2D)
             fused = window.epilogue(conv, op) if legacy and not params else None
+            path = "direct_overlap" if convolution == "direct_overlap" else "direct"
             if convolution == "rolling":
-                from conversion.input_to_matrix import rolling_conv
-
                 source_identity = sha256_text(ir.print_custom(placed.function))
-                routine, rolling_ir, receipt = rolling_conv.emit(
-                    conv, design, mapping_name, symbol, source_identity, fused=narrowed,
-                )
-                routines[symbol] = routine
-                artifact_name = f"rolling-{len(dispatches)}.mlir"
-                (destination / artifact_name).write_text(rolling_ir)
-                specialization = {"rolling_window": {**receipt, "artifact": artifact_name}}
-                path = "rolling"
-            else:
+                try:
+                    routine, rolling_ir, receipt = rolling_conv.emit(
+                        conv, design, mapping_name, symbol, source_identity, fused=narrowed,
+                    )
+                except rolling_conv.RollingUnavailable as error:
+                    specialization = {"schedule_fallback": {"requested": "rolling", "reason": str(error)}}
+                else:
+                    routines[symbol] = routine
+                    artifact_name = f"rolling-{len(dispatches)}.mlir"
+                    (destination / artifact_name).write_text(rolling_ir)
+                    specialization = {"rolling_window": {**receipt, "artifact": artifact_name}}
+                    path = "rolling"
+            if path != "rolling":
                 routines[symbol] = direct_conv.emit(
-                    conv, design, mapping_name, symbol, drain=convolution != "direct_overlap",
+                    conv, design, mapping_name, symbol, drain=path == "direct",
                     fused=narrowed or fused is not None,
                 )
-                path = "direct_overlap" if convolution == "direct_overlap" else "direct"
             if placed is None:
                 arguments = window.operands(conv, op, operand_transposes)
                 if narrowed:

@@ -13,6 +13,10 @@ from merlin.compiler.target.systolic.spatial.rolling_window import (
 )
 
 
+class RollingUnavailable(ValueError):
+    """The current window or target cannot use the optional row ring."""
+
+
 def _maximum(design, command, form, name, register_name, offset):
     fields = [
         field for instruction in design.isa["instructions"] if instruction["id"] == command
@@ -21,7 +25,7 @@ def _maximum(design, command, form, name, register_name, offset):
         for field in register["fields"] if field["name"] == name
     ]
     if len(fields) != 1 or fields[0]["offset"] != offset:
-        raise ValueError(f"rolling convolution requires encoded field {command}.{form}.{register_name}.{name}")
+        raise RollingUnavailable(f"rolling convolution requires encoded field {command}.{form}.{register_name}.{name}")
     field = fields[0]
     return field.get("maximum", (1 << field["width"]) - 1)
 
@@ -39,7 +43,7 @@ def _row_bounds(design, dim, fused):
     for command, form, prefix, register in (*operand, *result):
         if (_maximum(design, command, form, f"{prefix}_rows", register, 48) < dim
                 or _maximum(design, command, form, f"{prefix}_columns", register, 32) < dim):
-            raise ValueError(f"rolling convolution tile exceeds {command} extent fields")
+            raise RollingUnavailable(f"rolling convolution tile exceeds {command} extent fields")
 
     def addressable(fields):
         return 1 + min(_maximum(design, command, form, f"{prefix}_row", register, 0)
@@ -90,9 +94,9 @@ def emit(conv, design, mapping, symbol, source_identity, *, fused=False):
     filters = conv.filters
     span = (kh - 1) * dh + 1
     if oh <= dh // gcd(sh, dh) or sh // gcd(sh, dh) >= kh:
-        raise ValueError("rolling convolution requires vertically reused source taps")
+        raise RollingUnavailable("rolling convolution requires vertically reused source taps")
     if sw > _maximum(design, "CONFIG", "execute", "a_stride", "rs1", 16):
-        raise ValueError("horizontal stride exceeds the Gemmini execute stride field")
+        raise RollingUnavailable("horizontal stride exceeds the Gemmini execute stride field")
 
     # One DIM-wide channel plane per input-channel tile. Each valid source
     # pixel and padding pixel owns one row in each plane. The power-of-two
@@ -105,7 +109,7 @@ def emit(conv, design, mapping, symbol, source_identity, *, fused=False):
     result_rows = min(accumulator["rows"], result_addressable)
     bank_rows = min(scratch["rows"] // scratch["banks"], scratch_rows)
     if scratch["row_bytes"] != dim or pitch_bytes * span > bank_rows * dim:
-        raise ValueError("rolling convolution padded row ring does not fit one scratchpad bank")
+        raise RollingUnavailable("rolling convolution padded row ring does not fit one scratchpad bank")
     ring = propose_rolling_window(
         window, AddressWindow("scratchpad", 0, bank_rows * dim),
         source_identity=source_identity, alignment=pitch_bytes,
@@ -117,14 +121,14 @@ def emit(conv, design, mapping, symbol, source_identity, *, fused=False):
     panel = min((scratch_rows - weight_base) // weight_rows, result_rows // dim,
                 (filters + dim - 1) // dim)
     if panel < 1:
-        raise ValueError("rolling convolution has no disjoint storage for a full weight panel")
+        raise RollingUnavailable("rolling convolution has no disjoint storage for a full weight panel")
 
     try:
         module = materialize_rolling_window(ring)
     except ModuleNotFoundError as error:
         if error.name != "z3":
             raise
-        raise ValueError("rolling convolution requires the Merlin z3-solver verification dependency") from error
+        raise RollingUnavailable("rolling convolution requires the Merlin z3-solver verification dependency") from error
     builder = _C()
 
     def lower(kind, fields):

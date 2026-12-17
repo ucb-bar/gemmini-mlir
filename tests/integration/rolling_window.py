@@ -59,7 +59,12 @@ def run_case(spec, out, *, geometry, plan, design, tools, timeout):
         native = program / choice
         mixed = compile_mixed(program / "interface.mlir", spec, native, convolution=choice)
         dispatch, = mixed["dispatches"]
-        assert dispatch["path"] == choice
+        if choice == "rolling" and kernel == 1:
+            assert dispatch["path"] == "direct"
+            assert dispatch["schedule_fallback"]["requested"] == "rolling"
+            assert "vertically reused source taps" in dispatch["schedule_fallback"]["reason"]
+        else:
+            assert dispatch["path"] == choice
         executable = native / "forward.elf"
         if error := tools.link([*sources, native / mixed["artifact"]], executable, host=True):
             raise RuntimeError(error)
@@ -70,9 +75,10 @@ def run_case(spec, out, *, geometry, plan, design, tools, timeout):
         measurements[choice] = {"dispatch": dispatch, "replay": replay,
                                 "program_schedule_lowering": receipt.relative_to(out).as_posix()}
 
-    proof = measurements["rolling"]["dispatch"]["rolling_window"]["proof"]
-    assert proof["retained_rows_per_advance"] > 0
-    assert proof["dynamic_stage_rows"] < proof["unstaged_reference_rows"]
+    if kernel > 1:
+        proof = measurements["rolling"]["dispatch"]["rolling_window"]["proof"]
+        assert proof["retained_rows_per_advance"] > 0
+        assert proof["dynamic_stage_rows"] < proof["unstaged_reference_rows"]
     return {
         "inputs_and_golden_sha256": sha256_file(program / "capture.bin"),
         "source_sha256": prepared.prepared_sha256,
@@ -91,6 +97,7 @@ def run(spec, destination, timeout):
         "stride2-narrow": (2, 7, 33, 17, 19, 3, 2, 1, True),
         # Full raw result and more than one vertical frontier advance.
         "stride1-raw": (1, 6, 18, 5, 17, 3, 1, 1, False),
+        "pointwise-fallback": (1, 6, 18, 5, 17, 1, 1, 0, True),
     }
     results = {
         name: run_case(spec, destination / name, geometry=geometry, plan=plan, design=design, tools=tools, timeout=timeout)
