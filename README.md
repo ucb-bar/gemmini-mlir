@@ -70,6 +70,14 @@ and compute phases when the supplied RTL facts match the backend's
 document keeps the fully drained panel schedule. The receipt records which
 phase checks were available and which schedule ran.
 
+`--shared-rhs row-joined --facts PATH` tries one physical row tile for multiple
+independent raw signed projections that share an RHS. It retains the original
+argument order and separate outputs. The case must fit disjoint full-K LHS and
+RHS operand views and a private accumulator. Merlin checks the dense reduction,
+the partial-row DMA footprints and each counted completion scope. The backend
+uses the regular shared-RHS stream when the geometry or selected RTL facts do
+not admit this route. `mixed.json` records the selected route and its proof.
+
 ### Rolling convolution
 
 Use `--convolution rolling` with standard placed MLIR containing a checked
@@ -123,7 +131,7 @@ optional facts file enables a third arm with ordered phases.
 
 ```sh
 PYTHONPATH=. python tests/integration/shared_panels.py \
-  --design "$MERLIN_DESIGN" --out out/shared-panels --facts "$GEMMINI_RTL_FACTS"
+  --design "$MERLIN_DESIGN" --out out/shared-panels --facts "$GEMMINI_RTL_FACTS" --row-join
 ```
 
 For dense 2-D convolution, `--convolution direct` recovers the input windows

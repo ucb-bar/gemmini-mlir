@@ -108,7 +108,7 @@ def compile_mixed(source, design_path, destination, *, schedule="stream_tiles", 
     source_text = source.read_text()
     if convolution not in CONVOLUTION_SCHEDULES:
         raise ValueError(f"unknown convolution schedule {convolution!r}")
-    if shared_rhs not in ("stream", "panels"):
+    if shared_rhs not in ("stream", "panels", "row-joined"):
         raise ValueError(f"unknown shared RHS schedule {shared_rhs!r}")
     module = ir.parse(source_text)
     module.verify()
@@ -164,12 +164,15 @@ def compile_mixed(source, design_path, destination, *, schedule="stream_tiles", 
         retained = getattr(attrs.get("retain"), "data", None)
         if retained == "rhs" or (placed is None and sum(interface.op_name(child) == interface.MATMUL
                                                        for child in op.regions[0].block.ops) > 1):
-            panel_receipt = {} if shared_rhs == "panels" else None
+            panel_receipt = {} if shared_rhs != "stream" else None
             arguments, routines[symbol] = shared.lower(op, design, symbol, placed=placed, panel_receipt=panel_receipt,
-                                                       facts=facts)
+                                                       facts=facts, row_join=shared_rhs == "row-joined")
             if placed is None:
                 replace_with_call(module, op, symbol, arguments=arguments)
-            dispatches.append({"symbol": symbol, "path": "shared_rhs_panels" if panel_receipt else "shared_rhs",
+            path = "shared_rhs"
+            if panel_receipt:
+                path = "shared_rhs_row_join" if shared_rhs == "row-joined" else "shared_rhs_panels"
+            dispatches.append({"symbol": symbol, "path": path,
                                "sites": sites, **({"panel_schedule": panel_receipt} if panel_receipt else {})})
             continue
         mapping_name, params, arguments = _product(op, design, placed)
@@ -316,7 +319,7 @@ def main():
     parser.add_argument("--design", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--schedule", choices=SCHEDULES, default=SCHEDULES[0])
-    parser.add_argument("--shared-rhs", choices=("stream", "panels"), default="stream")
+    parser.add_argument("--shared-rhs", choices=("stream", "panels", "row-joined"), default="stream")
     parser.add_argument("--facts", type=Path, help="pinned RTL facts JSON for bounded device epochs")
     boundary = parser.add_mutually_exclusive_group()
     boundary.add_argument("--structured-dispatches", action="store_true",

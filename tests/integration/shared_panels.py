@@ -51,7 +51,9 @@ def graph(m, k, n):
 """
 
 
-def run(design_path, destination, engine, timeout, facts=None):
+def run(design_path, destination, engine, timeout, facts=None, *, row_join=False):
+    if row_join and facts is None:
+        raise ValueError("row join requires target-qualified RTL facts")
     design_path = design_path.resolve()
     design = load_design(design_path)
     mapping = design.software["mappings"]["matmul"]
@@ -68,7 +70,7 @@ def run(design_path, destination, engine, timeout, facts=None):
         (case / "original.mlir").write_text(source)
         prepared = FrontendProgram.from_prepared_ir("forward", source)
         plan = {"schema": "merlin.plan", "placement": {"shared_operands": True}}
-        placed = lower_prepared(prepared, [design], plan, supports_region=supports_region)
+        placed = lower_prepared(prepared, [design], plan, supports_region=supports_region, outlined=True, structured=True)
         path = case / "placed.mlir"
         path.write_text(placed.text)
         write_pretty_json(case / "placement.json", placed.placement)
@@ -79,12 +81,17 @@ def run(design_path, destination, engine, timeout, facts=None):
         expected = [a @ weights, b @ weights]
         harness_sources = harness(case, signature(source), inputs, expected, exact_float=True, warmup=True)
         arms = {}
-        for arm in ("stream", "panels", *(("epochs",) if facts is not None else ())):
+        modes = {"stream": "shared_rhs", "panels": "shared_rhs_panels"}
+        if facts is not None:
+            modes["epochs"] = "shared_rhs_panels"
+        if row_join:
+            modes["row-joined"] = "shared_rhs_row_join"
+        for arm, expected_route in modes.items():
             native = case / arm
             mixed = compile_mixed(path, design_path, native, shared_rhs="panels" if arm == "epochs" else arm,
-                                  facts=facts if arm == "epochs" else None)
+                                  facts=facts if arm in ("epochs", "row-joined") else None)
             routes = [row["path"] for row in mixed["dispatches"]]
-            assert routes == ["shared_rhs" if arm == "stream" else "shared_rhs_panels"], routes
+            assert routes == [expected_route], routes
             if arm == "epochs":
                 phase = mixed["dispatches"][0]["panel_schedule"]
                 assert all(part["proof"]["epoch_mode"] == "pure_phase_batches" for part in phase["parts"])
@@ -107,6 +114,10 @@ def run(design_path, destination, engine, timeout, facts=None):
             if "epochs" in arms:
                 epochs = arms["epochs"]["profile"]["target_commands"]
                 assert epochs["load"] == panels["load"] and epochs["fence"] < panels["fence"]
+            if row_join:
+                joined = arms["row-joined"]["profile"]["target_commands"]
+                assert joined["compute_ws"] * 2 == stream["compute_ws"]
+                assert joined["store"] == stream["store"]
         output[str(n)] = arms
     receipt = {"boundary_n": bound, "k": k, "engine": engine, "cases": output}
     write_pretty_json(destination / "comparison.json", receipt)
@@ -118,7 +129,8 @@ if __name__ == "__main__":
     parser.add_argument("--design", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--engine", default="spike-timing")
-    parser.add_argument("--facts", type=Path, help="include a third arm using target-qualified ordered epochs")
+    parser.add_argument("--facts", type=Path, help="include an arm using target-qualified ordered epochs")
+    parser.add_argument("--row-join", action="store_true", help="include the checked joined-row specialization")
     parser.add_argument("--timeout", type=float, default=120)
     args = parser.parse_args()
-    run(args.design, args.out, args.engine, args.timeout, args.facts)
+    run(args.design, args.out, args.engine, args.timeout, args.facts, row_join=args.row_join)
