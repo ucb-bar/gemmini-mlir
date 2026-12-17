@@ -1,12 +1,14 @@
 """Lower checked rolling row lifetimes to Gemmini loads and strided mesh reads."""
 
 from dataclasses import asdict
-from math import gcd, prod
+from math import ceil, gcd, prod
 
 from conversion.input_to_matrix import direct_conv
 from merlin.compiler.target.common.pipeline.program_limits import AddressWindow
 from merlin.compiler.target.systolic.spatial.rolling_window import (
+    emit_grouped_rolling_window,
     emit_rolling_window,
+    materialize_grouped_rolling_window,
     materialize_rolling_window,
     propose_rolling_window,
     rolling_window_text,
@@ -81,11 +83,11 @@ class _C:
         self.line("}")
 
 
-def emit(conv, design, mapping, symbol, source_identity, *, fused=False):
+def emit(conv, design, mapping, symbol, source_identity, *, fused=False, group_rows=False):
     """Reuse complete padded source rows until their checked final consumer."""
     dim, scratch, accumulator = direct_conv.validate(conv, design, mapping, fused=fused)
     window = conv.window
-    _, _, width, channels = window.input_shape
+    batch, _, _, channels = window.input_shape
     kh, kw = window.kernel
     oh, ow = window.output_spatial
     sh, sw = window.stride
@@ -108,23 +110,36 @@ def emit(conv, design, mapping, symbol, source_identity, *, fused=False):
     scratch_rows = min(scratch["rows"], local_addressable)
     result_rows = min(accumulator["rows"], result_addressable)
     bank_rows = min(scratch["rows"] // scratch["banks"], scratch_rows)
-    if scratch["row_bytes"] != dim or pitch_bytes * span > bank_rows * dim:
+    pitch = pitch_bytes // dim
+    if scratch["row_bytes"] != dim or pitch * span > bank_rows:
         raise RollingUnavailable("rolling convolution padded row ring does not fit one scratchpad bank")
-    ring = propose_rolling_window(
-        window, AddressWindow("scratchpad", 0, bank_rows * dim),
-        source_identity=source_identity, alignment=pitch_bytes,
-    )
-    if ring.row_stride_bytes != pitch_bytes or ring.cache.start != 0:
-        raise ValueError("rolling logical rows cannot be bound to the selected local row pitch")
-    weight_base = ring.required_bytes // dim
     weight_rows = prod(window.kernel) * tile_count * dim
-    panel = min((scratch_rows - weight_base) // weight_rows, result_rows // dim,
+    panel = min((scratch_rows - pitch * span) // weight_rows, result_rows // dim,
                 (filters + dim - 1) // dim)
     if panel < 1:
         raise RollingUnavailable("rolling convolution has no disjoint storage for a full weight panel")
 
+    output_rows = 1
+    if group_rows:
+        programming = design.software["programming"]
+        if (programming["ingress"], programming["retirement"], programming["completion"]["engine"]["load"]) != (
+            "rocc_ready_valid", "reservation_tag_completion", "local rows written",
+        ):
+            raise RollingUnavailable("grouped rolling requires backpressure and independent load retirement")
+        available = min(bank_rows, scratch_rows - panel * weight_rows)
+        output_rows = min(16, oh, 1 + (available // pitch - span) // sh)
+        if output_rows < 2:
+            raise RollingUnavailable("grouped rolling requires two or more output rows without shrinking the weight panel")
+    ring = propose_rolling_window(
+        window, AddressWindow("scratchpad", 0, bank_rows * dim),
+        source_identity=source_identity, alignment=pitch_bytes, slots=span + (output_rows - 1) * sh,
+    )
+    if ring.row_stride_bytes != pitch_bytes or ring.cache.start != 0:
+        raise ValueError("rolling logical rows cannot be bound to the selected local row pitch")
+    weight_base = ring.required_bytes // dim
     try:
-        module = materialize_rolling_window(ring)
+        module = (materialize_grouped_rolling_window(ring, output_rows=output_rows)
+                  if group_rows else materialize_rolling_window(ring))
     except ModuleNotFoundError as error:
         if error.name != "z3":
             raise
@@ -137,15 +152,27 @@ def emit(conv, design, mapping, symbol, source_identity, *, fused=False):
                 f"{symbol}_stage(image, {fields['source_byte']}, {fields['valid']}, "
                 f"{fields['cache_byte']} / DIM);"
             )
-        elif kind == "consume":
+        elif kind in ("consume", "consume_group"):
             bias = "bias, " if fused else ""
-            builder.line(f"{symbol}_row(weights, {bias}output, f, tiles, "
-                         f"{fields['image']}, {fields['output_y']});")
+
+            def consume(y):
+                builder.line(f"{symbol}_row(weights, {bias}output, f, tiles, {fields['image']}, {y});")
+
+            rows = fields.get("output_rows", 1)
+            if rows == 1:
+                consume(fields["output_y"])
+            else:
+                def consume_member(member):
+                    consume(builder.op("add", fields["output_y"], member))
+                    builder.line(f"if ({member} + 1 < {rows}) gemmini_fence();")
+
+                builder.loop(0, rows, 1, consume_member)
         elif kind in ("await_transport", "complete"):
             builder.line("gemmini_fence();")
         return True  # The C statement order carries the verified linear effect tokens.
 
-    proof = emit_rolling_window(module, ring, builder, lower)
+    proof = (emit_grouped_rolling_window(module, ring, builder, lower, output_rows=output_rows)
+             if group_rows else emit_rolling_window(module, ring, builder, lower))
     first, last = ring.source_columns
     first, last = first + left, last + left
     last_pixel = (ow - 1) * sw + (kw - 1) * dw
@@ -154,7 +181,7 @@ def emit(conv, design, mapping, symbol, source_identity, *, fused=False):
     source = SOURCE.format(
         symbol=symbol, dim=dim, channels=channels, filters=filters, oh=oh, ow=ow,
         kh=kh, kw=kw, sh=sh, sw=sw, dh=dh, dw=dw, pixels=pixels, slots=ring.image_slots,
-        pitch=pitch_bytes // dim, first=first, last=last,
+        pitch=pitch, first=first, last=last,
         weight_base=weight_base, panel=panel, loops="\n".join(builder.lines),
         result_type="elem_t" if fused else "acc_t",
         bias_argument="const acc_t *bias, " if fused else "",
@@ -163,6 +190,7 @@ def emit(conv, design, mapping, symbol, source_identity, *, fused=False):
         accumulate="1" if fused else "(tap || ch)", full_read=int(not fused),
     )
     schedule = rolling_window_text(module)
+    panel_count = ceil(filters / (panel * dim))
     return source, schedule, {
         "plan": asdict(ring), "proof": proof, "panel_tiles": panel,
         "physical": {
@@ -171,7 +199,13 @@ def emit(conv, design, mapping, symbol, source_identity, *, fused=False):
             "weight_scratchpad_rows": [weight_base, weight_base + panel * weight_rows],
             "accumulator_rows": [0, panel * dim],
             "padding": "zero move-in to every out-of-bounds physical pixel row",
-            "completion": "full fence before consuming, recycling ring slots or returning",
+            "completion": "full fence after staging each row group and before every reuse of accumulator or ring rows",
+            "fences": {
+                "transport": panel_count * batch * ceil(oh / output_rows),
+                "consumer": panel_count * batch * oh * ceil(ow / dim),
+            },
+            **({"grouped_progress": ["rocc_ready_valid", "reservation_tag_completion", "local rows written"]}
+               if group_rows else {}),
             "binding": {
                 "transfer": "MVIN writes consecutive local rows and advances host by CONFIG.load.host_stride_bytes",
                 "consume": "COMPUTE_PRELOADED reads A local rows separated by CONFIG.execute.a_stride",

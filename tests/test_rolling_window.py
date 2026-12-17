@@ -38,6 +38,35 @@ def test_counts_checked_frontier_and_disjoint_buffers(design):
     assert "rolling_window.await" in mlir and "rolling_window.complete" in mlir
 
 
+def test_group_cuts_transport_fences_and_preserves_consumer_fences(design):
+    conv = convolution((2, 7, 33, 17))
+    source, mlir, receipt = rolling_conv.emit(
+        conv, design, "matmul", "dispatch", "a" * 64, fused=True, group_rows=True,
+    )
+    assert receipt["proof"]["actual_ir_sha256"] == sha256_text(mlir)
+    assert receipt["proof"]["output_rows_per_group"] == 4
+    assert receipt["proof"]["dynamic_stage_rows"] == 18
+    assert receipt["physical"]["fences"] == {"transport": 2, "consumer": 16}
+    assert receipt["physical"]["ring_scratchpad_rows"][1] == receipt["physical"]["weight_scratchpad_rows"][0]
+    assert "rolling_window.consume_group" in mlir
+    assert " + 1 < 4) gemmini_fence();" in source
+
+
+def test_group_refuses_when_larger_ring_or_issue_binding_is_unavailable(design):
+    from copy import deepcopy
+
+    conv = convolution((2, 7, 257, 17))
+    rolling_conv.emit(conv, design, "matmul", "dispatch", "a" * 64)
+    with pytest.raises(rolling_conv.RollingUnavailable, match="two or more output rows"):
+        rolling_conv.emit(conv, design, "matmul", "dispatch", "a" * 64, group_rows=True)
+
+    software = deepcopy(design.software)
+    software["programming"]["retirement"] = "unspecified"
+    with pytest.raises(rolling_conv.RollingUnavailable, match="independent load retirement"):
+        rolling_conv.emit(convolution((2, 7, 33, 17)), replace(design, software=software),
+                          "matmul", "dispatch", "a" * 64, group_rows=True)
+
+
 @pytest.mark.parametrize(("shape", "kernel", "stride", "message"), [
     ((1, 7, 33, 17), (1, 1), (1, 1), "vertically reused source taps"),
     ((1, 7, 2500, 80), (3, 3), (1, 1), "does not fit one scratchpad bank"),

@@ -82,6 +82,12 @@ and records the physical buffers and proof in `mixed.json`.
 Windows without a viable ring use the fenced direct schedule and record the
 reason under `schedule_fallback`. Invalid proof or source binding fails compilation.
 
+`--convolution rolling_grouped` stages the union of multiple output rows before
+one transport fence. The group width follows the declared bank capacity, the
+strided source geometry and the space required by the original weight panel.
+Every consumer still fences before reusing accumulator rows. Selection is
+explicit because cycle benefits differ by geometry.
+
 From the Merlin checkout, run the paired PyTorch and Gemmini execution with
 a Python environment providing PyTorch, model2MLIR and `z3-solver`:
 

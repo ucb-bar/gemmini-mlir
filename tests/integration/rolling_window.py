@@ -55,13 +55,13 @@ def run_case(spec, out, *, geometry, plan, design, tools, timeout):
     sources = harness(program, signature(lowered.text), [value.numpy() for value in args], [golden],
                       exact_float=True, warmup=True)
     measurements = {}
-    for choice in ("direct", "direct_overlap", "rolling"):
+    for choice in ("direct", "direct_overlap", "rolling", "rolling_grouped"):
         native = program / choice
         mixed = compile_mixed(program / "interface.mlir", spec, native, convolution=choice)
         dispatch, = mixed["dispatches"]
-        if choice == "rolling" and kernel == 1:
+        if choice in ("rolling", "rolling_grouped") and kernel == 1:
             assert dispatch["path"] == "direct"
-            assert dispatch["schedule_fallback"]["requested"] == "rolling"
+            assert dispatch["schedule_fallback"]["requested"] == choice
             assert "vertically reused source taps" in dispatch["schedule_fallback"]["reason"]
         else:
             assert dispatch["path"] == choice
@@ -76,9 +76,14 @@ def run_case(spec, out, *, geometry, plan, design, tools, timeout):
                                 "program_schedule_lowering": receipt.relative_to(out).as_posix()}
 
     if kernel > 1:
-        proof = measurements["rolling"]["dispatch"]["rolling_window"]["proof"]
+        rolling = measurements["rolling"]["dispatch"]["rolling_window"]
+        grouped = measurements["rolling_grouped"]["dispatch"]["rolling_window"]
+        proof = rolling["proof"]
         assert proof["retained_rows_per_advance"] > 0
         assert proof["dynamic_stage_rows"] < proof["unstaged_reference_rows"]
+        assert grouped["proof"]["dynamic_stage_rows"] == proof["dynamic_stage_rows"]
+        assert grouped["physical"]["fences"]["transport"] < rolling["physical"]["fences"]["transport"]
+        assert grouped["physical"]["fences"]["consumer"] == rolling["physical"]["fences"]["consumer"]
     return {
         "inputs_and_golden_sha256": sha256_file(program / "capture.bin"),
         "source_sha256": prepared.prepared_sha256,

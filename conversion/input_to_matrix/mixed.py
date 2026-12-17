@@ -23,7 +23,8 @@ from merlin.runtime.toolchain import Tools
 
 
 MATRIX_COMMANDS = ("FLUSH", "CONFIG", "MVIN", "MVIN2", "PRELOAD", "COMPUTE_PRELOADED", "MVOUT")
-CONVOLUTION_SCHEDULES = ("im2col", "direct", "direct_overlap", "rolling")
+ROLLING_SCHEDULES = ("rolling", "rolling_grouped")
+CONVOLUTION_SCHEDULES = ("im2col", "direct", "direct_overlap", *ROLLING_SCHEDULES)
 
 
 def supports_region(region):
@@ -127,8 +128,10 @@ def compile_mixed(source, design_path, destination, *, schedule="stream_tiles", 
         if module.attributes.pop("merlin_iface.tile_reuse", builtin.ArrayAttr([])):
             raise ValueError("the mixed interface has cross-call device residency")
         module.attributes.pop("merlin_iface.program")
-    if convolution == "rolling" and not any(row.schedule == "direct_convolution" for row in placed_calls.values()):
-        raise ValueError("rolling requires a checked direct convolution in standard placed MLIR")
+    if convolution in ROLLING_SCHEDULES and not any(
+        row.schedule == "direct_convolution" for row in placed_calls.values()
+    ):
+        raise ValueError(f"{convolution} requires a checked direct convolution in standard placed MLIR")
     mapping = design.software["mappings"].get("matmul", {})
     if (design.name != "gemmini" or mapping.get("tile") != [16, 16, 16] or mapping["transpose_weights"]
             or design.memory(mapping["operand_storage"])["rows"] < 32):
@@ -195,21 +198,22 @@ def compile_mixed(source, design_path, destination, *, schedule="stream_tiles", 
                       and interface.op_name(op.regions[0].block.first_op) != interface.CONV2D)
             fused = window.epilogue(conv, op) if legacy and not params else None
             path = "direct_overlap" if convolution == "direct_overlap" else "direct"
-            if convolution == "rolling":
+            if convolution in ROLLING_SCHEDULES:
                 source_identity = sha256_text(ir.print_custom(placed.function))
                 try:
                     routine, rolling_ir, receipt = rolling_conv.emit(
                         conv, design, mapping_name, symbol, source_identity, fused=narrowed,
+                        group_rows=convolution == "rolling_grouped",
                     )
                 except rolling_conv.RollingUnavailable as error:
-                    specialization = {"schedule_fallback": {"requested": "rolling", "reason": str(error)}}
+                    specialization = {"schedule_fallback": {"requested": convolution, "reason": str(error)}}
                 else:
                     routines[symbol] = routine
                     artifact_name = f"rolling-{len(dispatches)}.mlir"
                     (destination / artifact_name).write_text(rolling_ir)
                     specialization = {"rolling_window": {**receipt, "artifact": artifact_name}}
-                    path = "rolling"
-            if path != "rolling":
+                    path = convolution
+            if path not in ROLLING_SCHEDULES:
                 routines[symbol] = direct_conv.emit(
                     conv, design, mapping_name, symbol, drain=path == "direct",
                     fused=narrowed or fused is not None,
