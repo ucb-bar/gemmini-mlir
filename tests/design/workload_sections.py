@@ -14,7 +14,7 @@ from xdsl.ir.affine import AffineMap
 from merlin.api import load_bundle
 from merlin.compiler.frontend import ir
 from merlin.contracts import load_design
-from merlin.oot.qualify import choose, sites
+from merlin.oot.grading.qualify import choose, sites
 from merlin.verification import reference
 from merlin.verification.numerical import load_program
 
