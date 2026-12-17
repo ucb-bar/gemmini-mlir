@@ -1,5 +1,8 @@
 """Emit counted 2-D convolution loops over the declared signed tile mapping."""
 
+from math import prod
+
+from merlin.compiler.target.systolic.convolution.dense_views import pointwise_dense_view
 from merlin.contracts.isa.policy import forbidden, refuse
 from merlin.contracts.numerics.arithmetic import bounded_signed_dot
 
@@ -36,7 +39,7 @@ def validate(conv, design, mapping, *, fused=False):
 
 
 def emit(conv, design, mapping, symbol, *, drain=True, fused=False):
-    """Use NHWC activations and HWIO weights; return a row-major M by N result."""
+    """Return the direct routine and its optional no-copy pointwise view."""
     dim, scratch, accumulator = validate(conv, design, mapping, fused=fused)
     window = conv.window
     batch, height, width, channels = window.input_shape
@@ -46,6 +49,18 @@ def emit(conv, design, mapping, symbol, *, drain=True, fused=False):
     dh, dw = window.dilation
     top, left, _, _ = window.padding
     filters = conv.filters
+    positions = batch * prod(window.output_spatial)
+    view = pointwise_dense_view(window, filters, output_shape=(positions, filters)) if drain else None
+    # The counted sender increments its signed index by a whole tile at the tail.
+    if view is not None and positions + dim < 1 << 31:
+        # The underlying ABI already passes contiguous NHWC, HWIO and positions-by-filters.
+        # Sweep the same physical buffers as one row so a tile can cross image-row boundaries.
+        batch, height, width = 1, 1, positions
+        oh, ow = height, width
+        dh, dw = (1, 1)
+        receipt = view.record()
+    else:
+        receipt = None
     taps = kh * kw * ((channels + dim - 1) // dim)
     panel = min((scratch["rows"] - dim) // (taps * dim), accumulator["rows"] // dim,
                 (filters + dim - 1) // dim)
@@ -53,14 +68,15 @@ def emit(conv, design, mapping, symbol, *, drain=True, fused=False):
     if not drain and (programming["hazard_policy"] != "hardware_reservation_station"
                       or programming["issue_order"] != "dependency_ready_per_queue"):
         raise ValueError("overlapping window tiles requires ordered Gemmini reservation-station hazards")
-    return SOURCE.format(symbol=symbol, dim=dim, panel=max(1, panel), resident=int(panel > 0), drain=int(drain),
-                         result_type="elem_t" if fused else "acc_t",
-                         bias_argument="const acc_t *bias, " if fused else "",
-                         bias_setup="gemmini_extended3_config_ld(0, MVIN_SCALE_IDENTITY, false, 2);" if fused else "",
-                         bias_seed=BIAS_SEED if fused else "", accumulate="1" if fused else "(tap || ch)",
-                         full_read=int(not fused),
-                         batch=batch, height=height, width=width, ci=channels, co=filters,
-                         kh=kh, kw=kw, oh=oh, ow=ow, sh=sh, sw=sw, dh=dh, dw=dw, top=top, left=left)
+    source = SOURCE.format(symbol=symbol, dim=dim, panel=max(1, panel), resident=int(panel > 0), drain=int(drain),
+                           result_type="elem_t" if fused else "acc_t",
+                           bias_argument="const acc_t *bias, " if fused else "",
+                           bias_setup="gemmini_extended3_config_ld(0, MVIN_SCALE_IDENTITY, false, 2);" if fused else "",
+                           bias_seed=BIAS_SEED if fused else "", accumulate="1" if fused else "(tap || ch)",
+                           full_read=int(not fused),
+                           batch=batch, height=height, width=width, ci=channels, co=filters,
+                           kh=kh, kw=kw, oh=oh, ow=ow, sh=sh, sw=sw, dh=dh, dw=dw, top=top, left=left)
+    return source, receipt
 
 
 BIAS_SEED = """

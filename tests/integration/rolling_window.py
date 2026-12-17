@@ -59,6 +59,13 @@ def run_case(spec, out, *, geometry, plan, design, tools, timeout):
         native = program / choice
         mixed = compile_mixed(program / "interface.mlir", spec, native, convolution=choice)
         dispatch, = mixed["dispatches"]
+        if kernel == 1 and stride == 1 and padding == 0 and choice != "direct_overlap":
+            view = dispatch["pointwise_dense_view"]
+            assert view["window"]["input_shape"] == (batch, height, width, channels)
+            assert view["dimensions"] == (batch * height * width, channels, filters)
+            assert view["payload_copies"] == 0
+        else:
+            assert "pointwise_dense_view" not in dispatch
         if choice in ("rolling", "rolling_grouped") and kernel == 1:
             assert dispatch["path"] == "direct"
             assert dispatch["schedule_fallback"]["requested"] == choice
@@ -103,6 +110,7 @@ def run(spec, destination, timeout):
         # Full raw result and more than one vertical frontier advance.
         "stride1-raw": (1, 6, 18, 5, 17, 3, 1, 1, False),
         "pointwise-fallback": (1, 6, 18, 5, 17, 1, 1, 0, True),
+        "pointwise-batch-boundary": (2, 3, 5, 17, 9, 1, 1, 0, False),
     }
     results = {
         name: run_case(spec, destination / name, geometry=geometry, plan=plan, design=design, tools=tools, timeout=timeout)

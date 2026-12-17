@@ -214,10 +214,12 @@ def compile_mixed(source, design_path, destination, *, schedule="stream_tiles", 
                     specialization = {"rolling_window": {**receipt, "artifact": artifact_name}}
                     path = convolution
             if path not in ROLLING_SCHEDULES:
-                routines[symbol] = direct_conv.emit(
+                routines[symbol], view = direct_conv.emit(
                     conv, design, mapping_name, symbol, drain=path == "direct",
                     fused=narrowed or fused is not None,
                 )
+                if view is not None:
+                    specialization["pointwise_dense_view"] = view
             if placed is None:
                 arguments = window.operands(conv, op, operand_transposes)
                 if narrowed:
