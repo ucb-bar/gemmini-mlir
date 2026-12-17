@@ -151,7 +151,8 @@ def compile_mixed(source, design_path, destination, *, schedule="stream_tiles", 
 
     dispatches, routines, fused_dispatches = [], {}, []
     operand_transposes = {}
-    for op in list(ir.entry_function(module).body.block.ops):
+    operations = placed_calls if placed_program is not None else ir.entry_function(module).body.block.ops
+    for op in list(operations):
         placed = placed_calls.get(op)
         if interface.op_name(op) == "merlin_iface.tile":
             raise ValueError("the mixed raw path requires a dispatch, not a bound tile")
