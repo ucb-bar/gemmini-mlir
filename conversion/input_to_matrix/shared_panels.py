@@ -146,7 +146,8 @@ class _C:
         self.line("}")
 
 
-def _render(result, instructions, symbol, args, inputs, outputs, *, dim, k, n):
+def render_dense_commands(result, instructions, *, dim):
+    """Render one verified counted kernel using the backend's Gemmini command ABI."""
     from merlin.compiler.target.common.loops.scf_commands import emit_scf_commands, materialize_scf_commands
 
     result.revalidate()
@@ -165,19 +166,32 @@ def _render(result, instructions, symbol, args, inputs, outputs, *, dim, k, n):
     emit_scf_commands(module, builder, lower_call, tensors={arg.name: arg.name for arg in kernel.args})
     result.revalidate()
     body = "\n".join(builder.lines)
-    return f"""#include "include/gemmini.h"
+    source = f"""#include "include/gemmini.h"
 _Static_assert(DIM == {dim} && sizeof(elem_t) == 1 && sizeof(acc_t) == 4, "incompatible accelerator");
 static void {kernel.name}({parameters}) {{
 {body}
     gemmini_fence();
 }}
-void {symbol}({", ".join(args)}) {{
-    gemmini_fence();
+"""
+    return source, kernel, module
+
+
+def configure_dense(k, n, *, drain=False):
+    """Configure the untransposed, unscaled DIM tile ABI."""
+    post_config = "\n    gemmini_fence();" if drain else ""
+    return f"""    gemmini_fence();
     gemmini_flush(0);
     gemmini_config_ex(WEIGHT_STATIONARY, NO_ACTIVATION, 0);
     gemmini_config_ld({k});
     gemmini_extended3_config_ld({n}, MVIN_SCALE_IDENTITY, false, 1);
-    gemmini_extended_config_st({n} * sizeof(acc_t), NO_ACTIVATION, 1.0f);
+    gemmini_extended_config_st({n} * sizeof(acc_t), NO_ACTIVATION, 1.0f);{post_config}"""
+
+
+def _render(result, instructions, symbol, args, inputs, outputs, *, dim, k, n):
+    source, kernel, module = render_dense_commands(result, instructions, dim=dim)
+    return source + f"""
+void {symbol}({", ".join(args)}) {{
+{configure_dense(k, n)}
     {kernel.name}((elem_t *)weight, {", ".join(f"(elem_t *){v}" for v in inputs)}, {", ".join(outputs)});
 }}
 """, kernel, module

@@ -60,6 +60,37 @@ shared-KV placement packs each group's query rows into one plane. The optional
 when the accumulator can hold every live output row tile. Compare it with
 `stream_tiles` using the same capture and timing engine.
 
+The experimental `--dense-panels --facts PATH` option tries two scratchpad
+windows for an outlined, zero-seeded rank-two signed INT8 product with an INT32
+result. It uses the matching `facts-v6.json` from the `fire-aligned-30mhz` RTL
+capture referenced by [the ordering receipt](compiler/backend/conv_ordering.json).
+The compiler checks the selected design, scratchpad and accumulator geometry,
+queue limits, and the four disjoint load/execute dependencies. The generated
+routine uses Gemmini's weight-stationary mode and a full platform fence at each
+verified completion boundary. It assumes that this platform's RV64 fence drains
+Gemmini and makes host results visible.
+
+```sh
+python -m conversion.input_to_matrix.mixed path/to/placed.mlir \
+  --design examples/designs/gemmini/spec --out out/gemmini-dense-panels \
+  --dense-panels --facts path/to/facts-v6.json
+```
+
+Merlin ranks feasible blocks by operand bytes and verifies at most eight
+candidates. The existing matrix routine handles a single K panel, unsupported
+arithmetic, missing facts, and exhausted searches. `mixed.json` records the
+selection or fallback, and `command-scf-lowering.json` links each emitted
+two-window plan and the SCF that the backend consumed. The selection uses a
+traffic estimate. Its speedup depends on the shape and runner.
+
+The paired replay checks the selected ELF's command operands and fences on
+functional Spike, then records timing separately under the pinned observer.
+
+```sh
+python tests/integration/dense_panels.py --design examples/designs/gemmini/spec \
+  --facts path/to/facts-v6.json --out out/gemmini-dense-panels-replay
+```
+
 Use `--schedule stream_tiles_drained` to wait after every raw matrix tile
 writeback before issuing subsequent loads or stores. It keeps the same tile
 traversal, DMA ranges, and output ABI as `stream_tiles`. Each tile has a full
