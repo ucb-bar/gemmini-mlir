@@ -8,7 +8,7 @@ from xdsl.dialects import builtin
 from xdsl.rewriter import Rewriter
 
 from conversion.input_to_matrix import dense_panels as panel_overlap
-from conversion.input_to_matrix import direct_conv, rolling_conv, shared, window
+from conversion.input_to_matrix import dense_panel_policy as panel_policy, direct_conv, rolling_conv, shared, window
 from conversion.input_to_matrix.raw_matmul import SCHEDULES, emit
 from merlin.common.digest import sha256_file, sha256_text, write_pretty_json
 from merlin.compiler import interface
@@ -103,7 +103,8 @@ def _product(dispatch, design, placed=None):
 
 
 def compile_mixed(source, design_path, destination, *, schedule="stream_tiles", convolution="im2col",
-                  shared_rhs="stream", facts=None, timeout=300, convolution_policy=None, dense_panels=False):
+                  shared_rhs="stream", facts=None, timeout=300, convolution_policy=None,
+                  dense_panels=False, dense_panel_policy=None):
     """Emit one host object and device routines from the pinned interface."""
     design = load_design(design_path)
     source_text = source.read_text()
@@ -111,6 +112,9 @@ def compile_mixed(source, design_path, destination, *, schedule="stream_tiles", 
         raise ValueError(f"unknown convolution schedule {convolution!r}")
     if shared_rhs not in ("stream", "panels", "row-joined"):
         raise ValueError(f"unknown shared RHS schedule {shared_rhs!r}")
+    if dense_panel_policy is not None and (dense_panels or schedule != panel_policy.BASELINE):
+        raise ValueError("the frozen dense panel policy compares against stream_tiles and cannot use an explicit override")
+    panel_digest = panel_policy.policy_digest(dense_panel_policy) if dense_panel_policy is not None else None
     module = ir.parse(source_text)
     module.verify()
     from merlin.compiler.placement import outlined
@@ -148,7 +152,8 @@ def compile_mixed(source, design_path, destination, *, schedule="stream_tiles", 
     if units != builtin.DictionaryAttr({design.name: builtin.StringAttr(design.sha256)}):
         raise ValueError("the mixed interface must pin the selected Gemmini design")
     panel_platform, panel_refusal = None, None
-    if dense_panels and placed_program is not None:
+    panel_request = "dense_panel_policy" if dense_panel_policy is not None else "dense_panels"
+    if (dense_panels or dense_panel_policy is not None) and placed_program is not None:
         try:
             panel_platform = panel_overlap.select_platform(design, facts)
         except panel_overlap.PanelsUnavailable as error:
@@ -157,6 +162,9 @@ def compile_mixed(source, design_path, destination, *, schedule="stream_tiles", 
     tools = Tools.find()
     if tools.chipyard is None:
         raise ValueError("the mixed Gemmini compiler requires the Gemmini Chipyard header checkout")
+    panel_identity = None
+    if dense_panel_policy is not None and panel_platform is not None:
+        panel_identity = panel_policy.identity(design, panel_platform, tools)
 
     from merlin.oot.repository import command_scf
 
@@ -273,13 +281,22 @@ def compile_mixed(source, design_path, destination, *, schedule="stream_tiles", 
             m, k, n = (*lhs[-2:], rhs[-1])
             if len(lhs) == 3:
                 params["batch"] = lhs[0]
-            if dense_panels:
+            if dense_panels or dense_panel_policy is not None:
                 if placed is None or params:
                     reason = "overlap requires one outlined rank-two product with a raw INT32 result"
                 else:
                     reason = panel_refusal
                 if reason is None:
                     try:
+                        if dense_panel_policy is not None:
+                            if not panel_policy.whole_entry(module, placed):
+                                raise panel_overlap.PanelsUnavailable("the timing policy requires one isolated entry dispatch")
+                            panel_source = panel_overlap.read_problem(placed, design)
+                            profile = panel_policy.profile(placed, panel_source)
+                            preferred, reason = panel_policy.preference(dense_panel_policy, panel_identity, profile)
+                            specialization["dense_panel_policy"] = {"profile": profile, "preferred": preferred}
+                            if not preferred:
+                                raise panel_overlap.PanelsUnavailable(reason)
                         selected, panel_report = panel_overlap.lower(placed, design, symbol, panel_platform)
                     except panel_overlap.PanelsUnavailable as error:
                         reason = str(error)
@@ -295,7 +312,7 @@ def compile_mixed(source, design_path, destination, *, schedule="stream_tiles", 
                             reason = panel_report["reason"]
                             specialization["dense_panel_search"] = panel_report
                 if reason is not None:
-                    specialization["schedule_fallback"] = {"requested": "dense_panels", "reason": reason}
+                    specialization["schedule_fallback"] = {"requested": panel_request, "reason": reason}
             if path == "matmul":
                 routines[symbol] = emit(m, k, n, design, mapping_name, schedule=schedule, parameters=params, symbol=symbol)
             if placed is None:
@@ -331,6 +348,9 @@ def compile_mixed(source, design_path, destination, *, schedule="stream_tiles", 
               "census": census, "host_temporary_bytes": scratch}
     if dense_panels:
         record["dense_panel_policy"] = "experimental_two_window"
+    if panel_digest is not None:
+        record["dense_panel_policy"] = {"sha256": panel_digest,
+                                        "runner": dense_panel_policy.get("runner"), "identity": panel_identity}
     if placed_program is not None:
         from merlin.oot.repository.dispatch_checks import verify_program
 
@@ -357,7 +377,8 @@ def compile_mixed(source, design_path, destination, *, schedule="stream_tiles", 
 
 def compile_bundle(bundle, design_path, destination, plan, *, schedule="stream_tiles", convolution="im2col",
                    structured_dispatches=False,
-                   outlined_dispatches=None, shared_rhs="stream", facts=None, convolution_policy=None, dense_panels=False):
+                   outlined_dispatches=None, shared_rhs="stream", facts=None, convolution_policy=None,
+                   dense_panels=False, dense_panel_policy=None):
     """Apply one checked compiler plan to a PyTorch capture and emit RV64 objects."""
     from merlin.compiler.pipeline import load_plan, lower, write
     from merlin.oot.repository.hooks import production_plan_problem
@@ -373,7 +394,7 @@ def compile_bundle(bundle, design_path, destination, plan, *, schedule="stream_t
         directory = destination / program.name
         compile_mixed(directory / "interface.mlir", design_path, directory / "native", schedule=schedule,
                       convolution=convolution, shared_rhs=shared_rhs, facts=facts, convolution_policy=convolution_policy,
-                      dense_panels=dense_panels)
+                      dense_panels=dense_panels, dense_panel_policy=dense_panel_policy)
     return programs
 
 
@@ -385,8 +406,11 @@ def main():
     parser.add_argument("--schedule", choices=SCHEDULES, default=SCHEDULES[0])
     parser.add_argument("--shared-rhs", choices=("stream", "panels", "row-joined"), default="stream")
     parser.add_argument("--facts", type=Path, help="pinned RTL facts JSON for bounded device epochs")
-    parser.add_argument("--dense-panels", action="store_true",
-                        help="try experimental checked two-window scheduling for raw outlined INT8 matmul")
+    dense_mode = parser.add_mutually_exclusive_group()
+    dense_mode.add_argument("--dense-panels", action="store_true",
+                            help="try experimental checked two-window scheduling for raw outlined INT8 matmul")
+    dense_mode.add_argument("--dense-panel-policy", type=Path,
+                            help="apply a frozen paired timing preference for two-window dense scheduling")
     boundary = parser.add_mutually_exclusive_group()
     boundary.add_argument("--structured-dispatches", action="store_true",
                           help="emit standard MLIR dispatch bodies when compiling a bundle with --plan")
@@ -400,14 +424,17 @@ def main():
     parser.add_argument("--tune-convolution", nargs=2, metavar=("INPUTS_NPZ", "GOLDENS_NPZ"), type=Path,
                         help="compare schedules on placed MLIR with independent arrays keyed by ABI order")
     args = parser.parse_args()
-    policy = None
-    if args.convolution_policy:
+    policy, dense_policy = None, None
+    if args.convolution_policy or args.dense_panel_policy:
         from merlin.oot.grading.measurement import read
 
-        policy = read(args.convolution_policy)
+        policy = read(args.convolution_policy) if args.convolution_policy else None
+        dense_policy = read(args.dense_panel_policy) if args.dense_panel_policy else None
+    if dense_policy is not None and args.schedule != panel_policy.BASELINE:
+        parser.error("a dense panel policy requires --schedule stream_tiles")
     if args.tune_convolution:
         if (policy is not None or args.plan is not None or args.facts is not None or args.convolution != "im2col"
-                or args.shared_rhs != "stream" or args.schedule != SCHEDULES[0] or args.dense_panels):
+                or args.shared_rhs != "stream" or args.schedule != SCHEDULES[0] or args.dense_panels or dense_policy is not None):
             parser.error("convolution tuning takes one placed program and chooses its own schedule")
         from numpy import load
 
@@ -431,11 +458,11 @@ def main():
                        convolution=args.convolution,
                        structured_dispatches=args.structured_dispatches, outlined_dispatches=args.outlined_dispatches,
                        shared_rhs=args.shared_rhs, facts=args.facts, convolution_policy=policy,
-                       dense_panels=args.dense_panels)
+                       dense_panels=args.dense_panels, dense_panel_policy=dense_policy)
     else:
         compile_mixed(args.input, args.design, args.out, schedule=args.schedule, convolution=args.convolution,
                       shared_rhs=args.shared_rhs, facts=args.facts, convolution_policy=policy,
-                      dense_panels=args.dense_panels)
+                      dense_panels=args.dense_panels, dense_panel_policy=dense_policy)
 
 
 if __name__ == "__main__":

@@ -91,6 +91,33 @@ python tests/integration/dense_panels.py --design examples/designs/gemmini/spec 
   --facts path/to/facts-v6.json --out out/gemmini-dense-panels-replay
 ```
 
+Use `--dense-panel-policy PATH` to require a frozen timing preference instead of
+requesting every legal overlap. The policy is separate from RTL qualification,
+and the compiler still checks the selected schedule before emitting it. The
+first measured class is an isolated raw entry dispatch with fixed K and N,
+fixed primitive tile counts and tail pattern, and bounded M. The compiler
+retains `stream_tiles` if the class or implementation changes or facts are
+unavailable. The compile receipt records the canonical policy SHA-256.
+
+```sh
+python tests/integration/dense_panels.py --qualify-policy \
+  --design examples/designs/gemmini/spec --facts path/to/facts-v6.json \
+  --out out/gemmini-dense-panel-policy
+python -m conversion.input_to_matrix.mixed path/to/placed.mlir \
+  --design examples/designs/gemmini/spec --out out/gemmini-policy-compile \
+  --facts path/to/facts-v6.json \
+  --dense-panel-policy out/gemmini-dense-panel-policy/frozen-panel-policy.json
+python tests/integration/dense_panels.py \
+  --verify-policy out/gemmini-dense-panel-policy/qualification.json
+```
+
+Qualification alternates the two arms, repeats each pair, then confirms the
+winner with fresh simulator processes. Every process warms the program once
+and measures the subsequent complete invocation. The qualification receipt pins
+the source, policy and independent timing and command artifacts. You can edit a
+local policy, but that changes its digest and the previous qualification no
+longer applies.
+
 Use `--schedule stream_tiles_drained` to wait after every raw matrix tile
 writeback before issuing subsequent loads or stores. It keeps the same tile
 traversal, DMA ranges, and output ABI as `stream_tiles`. Each tile has a full

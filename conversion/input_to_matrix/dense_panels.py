@@ -96,8 +96,8 @@ def select_platform(design, facts):
     }
 
 
-def lower(placed, design, symbol, platform):
-    """Check the original dispatch, search generic panel plans and emit through SCF."""
+def read_problem(placed, design):
+    """Check one original raw source and derive its geometry and storage."""
     product, = placed.projections()
     if set(product.operands) != {0, 1} or len(placed.block.args) != 2:
         raise PanelsUnavailable("overlap requires two independently named tensor input ports")
@@ -121,6 +121,15 @@ def lower(placed, design, symbol, platform):
     problem = DenseProblem(m, k, n, tm, tk, tn, 1, 1, 4)
     resources = DenseResources(operand["bytes"], accumulator["bytes"],
                                partial_output_tiles=True, partial_output_blocks=True)
+    return problem, resources, storage, ports
+
+
+def lower(placed, design, symbol, platform):
+    """Search generic panel plans and emit the verified result through SCF."""
+    problem, resources, storage, ports = read_problem(placed, design)
+    m, k, n = problem.m, problem.k, problem.n
+    tm = problem.tile_m
+    mapping = design.software["mappings"][placed.mapping]
 
     def encode(op):
         call = encode_dense_call(op)
