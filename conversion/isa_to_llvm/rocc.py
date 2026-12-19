@@ -28,7 +28,7 @@ def _lower_function(function, catalog):
         raise ValueError("Gemmini forward takes ordinary pointers and returns void")
     abi = ", ".join(f"%p{i}: !llvm.ptr" for i in range(len(block.args)))
     name = StringIO()
-    Printer(stream=name).print_symbol_name(function.sym_name)
+    Printer(stream=name).print_symbol_name(function.sym_name.data)
     lines = [f"  llvm.func {name.getvalue()}({abi}) {{"]
     for index, op in enumerate(list(block.ops)[:-1]):
         if isinstance(op, builtin.UnregisteredOp) and op.op_name.data == "gemmini_host.fence":

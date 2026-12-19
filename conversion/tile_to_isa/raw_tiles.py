@@ -85,7 +85,7 @@ def _lower_function(function, catalog, dim, controls, reuse):
 
     abi = ", ".join(f"%p{i}: !llvm.ptr" for i in range(len(inputs) + len(outputs)))
     name = StringIO()
-    Printer(stream=name).print_symbol_name(function.sym_name)
+    Printer(stream=name).print_symbol_name(function.sym_name.data)
     lines = [f"  func.func {name.getvalue()}({abi}) {{", command(catalog, "flush"),
              command(catalog, "config_execute", rs1_dataflow=1, rs1_a_stride=1,
                      rs1_accumulator_scale_bits=IDENTITY_SCALE, rs2_c_stride=1),
