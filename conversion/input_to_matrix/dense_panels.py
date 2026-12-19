@@ -20,7 +20,7 @@ from merlin.compiler.target.systolic.planning import DenseProblem, DenseResource
 
 _ORDERING = Path(__file__).parents[2] / "compiler" / "backend" / "conv_ordering.json"
 _ORDERING_FILE_SHA256 = "fc44026a6df2aa501753ab367115d8b64f1d5342705f8a8f682c73c11878b952"
-_DESIGN_SHA256 = "42b66787397bb3ac79a6d980d3dcd9a98e9d012ed56fd11a6bf80305963ab8d8"
+_DESIGN_SHA256 = "c6ae801ad4a6d2becaedefc870afdaadaa882872a67e834f1727056a6756fa2d"
 _READERS = ("PRELOAD.weight_spad", "COMPUTE_PRELOADED.a_spad")
 _WRITERS = ("MVIN.spad_addr", "MVIN2.spad_addr")
 
