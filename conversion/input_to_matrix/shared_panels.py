@@ -6,8 +6,7 @@ from pathlib import Path
 
 from merlin.common.digest import canonical_sha256, sha256_file
 from merlin.compiler.schedule.blocks import Load, Store
-from merlin.compiler.schedule.kernel_ir.codegen import emit_c_function
-from merlin.compiler.schedule.kernel_ir.ir import InstrDef, InstructionSet, Operand, Ptr, as_expr
+from merlin.compiler.schedule.kernel_ir.ir import InstrDef, Operand, Ptr, as_expr
 from merlin.compiler.schedule.nests.counted import decode_dense_call, encode_dense_call
 from merlin.compiler.target.systolic.dense.compact import DenseLoopAdapter, DenseLoopStorage, DenseMemoryView
 from merlin.compiler.target.systolic.dense.verification import DenseVerificationUnavailable
@@ -111,13 +110,67 @@ def _transfer_limits(design, instruction, payload, local_prefix, capacity):
                             (1 << cols["width"]) - 1, row["step"])
 
 
-def _render(design, result, instruction_set, symbol, args, inputs, outputs, *, dim, k, n, index_bits):
-    iset = InstructionSet(design.name, instruction_set, {"i8": "elem_t", "i32": "acc_t"}, "gemmini_fence();")
-    body = emit_c_function(result.kernel, iset, symbol=result.kernel.name, index_bits=index_bits)
+class _C:
+    """Render the integer SSA consumed by the Gemmini command callbacks."""
+
+    def __init__(self):
+        self.lines = []
+        self.depth = 1
+        self.loops = 0
+
+    def line(self, text):
+        self.lines.append("    " * self.depth + text)
+
+    def op(self, kind, lhs, rhs):
+        token = {"add": "+", "mul": "*"}[kind]
+        return f"({lhs} {token} {rhs})"
+
+    def cmp(self, kind, lhs, rhs):
+        if kind != "eq":
+            raise ValueError(f"unsupported command comparison {kind}")
+        return f"({lhs} == {rhs})"
+
+    def select(self, condition, lhs, rhs):
+        return f"({condition} ? {lhs} : {rhs})"
+
+    def pointer(self, base, offset):
+        return f"((uint8_t *){base} + {offset})"
+
+    def loop(self, lower, upper, step, body):
+        index = f"command_index{self.loops}"
+        self.loops += 1
+        self.line(f"for (int64_t {index} = {lower}; {index} < {upper}; {index} += {step}) {{")
+        self.depth += 1
+        body(index)
+        self.depth -= 1
+        self.line("}")
+
+
+def _render(result, instructions, symbol, args, inputs, outputs, *, dim, k, n):
+    from merlin.compiler.target.common.loops.scf_commands import emit_scf_commands, materialize_scf_commands
+
     result.revalidate()
+    kernel = result.kernel
+    module = materialize_scf_commands(kernel)
+    builder = _C()
+    c_types = {"i8": "elem_t", "i32": "acc_t"}
+    parameters = ", ".join(f"{c_types[arg.dtype]} *{arg.name}" for arg in kernel.args)
+
+    def lower_call(instruction, operands, metadata):
+        command = instructions[instruction]
+        if tuple(operands) != command.operand_names() or metadata.unit is not None:
+            raise ValueError("SCF command does not match the target emitter ABI")
+        builder.line(command.render_c(list(operands.values())))
+
+    emit_scf_commands(module, builder, lower_call, tensors={arg.name: arg.name for arg in kernel.args})
+    result.revalidate()
+    body = "\n".join(builder.lines)
     return f"""#include "include/gemmini.h"
 _Static_assert(DIM == {dim} && sizeof(elem_t) == 1 && sizeof(acc_t) == 4, "incompatible accelerator");
+static void {kernel.name}({parameters}) {{
 {body}
+    gemmini_fence();
+}}
 void {symbol}({", ".join(args)}) {{
     gemmini_fence();
     gemmini_flush(0);
@@ -125,9 +178,9 @@ void {symbol}({", ".join(args)}) {{
     gemmini_config_ld({k});
     gemmini_extended3_config_ld({n}, MVIN_SCALE_IDENTITY, false, 1);
     gemmini_extended_config_st({n} * sizeof(acc_t), NO_ACTIVATION, 1.0f);
-    {result.kernel.name}((elem_t *)weight, {", ".join(f"(elem_t *){v}" for v in inputs)}, {", ".join(outputs)});
+    {kernel.name}((elem_t *)weight, {", ".join(f"(elem_t *){v}" for v in inputs)}, {", ".join(outputs)});
 }}
-"""
+""", kernel, module
 
 
 def lower(design, mapping, symbol, args, inputs, outputs, *, m, k, n, source_identity, facts=None, row_join=None):
@@ -181,8 +234,7 @@ def lower(design, mapping, symbol, args, inputs, outputs, *, m, k, n, source_ide
         if tuple("weight" if index == rhs_argument else left_arguments[index]
                  for index in result.argument_order) != ("weight", *inputs):
             raise ValueError("checked joined-row argument order differs from the source dispatch order")
-        return _render(design, result, COMMANDS, symbol, args, inputs, outputs,
-                       dim=dim, k=k, n=n, index_bits=adapter.index_bits), result.report
+        return _render(result, COMMANDS, symbol, args, inputs, outputs, dim=dim, k=k, n=n), result.report
     problems = (DenseProblem(m, k, n, dim, dim, dim, *element_bytes),) * len(inputs)
     storages = (storage,) * len(inputs)
     law = DenseRHSReuseLaw(
@@ -223,5 +275,4 @@ def lower(design, mapping, symbol, args, inputs, outputs, *, m, k, n, source_ide
     instruction_set = {DRAIN: COMMANDS[DRAIN]}
     for owner in ("common", *(str(i) for i in range(len(inputs)))):
         instruction_set.update({f"{owner}_{name}": definition for name, definition in COMMANDS.items() if name != DRAIN})
-    return _render(design, result, instruction_set, symbol, args, inputs, outputs,
-                   dim=dim, k=k, n=n, index_bits=adapter.index_bits), result.realization
+    return _render(result, instruction_set, symbol, args, inputs, outputs, dim=dim, k=k, n=n), result.realization

@@ -50,7 +50,7 @@ def _structured_products(dispatch, placed=None):
     return left, block.args[first.operands[1]], first.scale, first.relu
 
 
-def lower(dispatch, design, symbol, *, placed=None, panel_receipt=None, facts=None, row_join=False):
+def lower(dispatch, design, symbol, *, placed=None, panel_receipt=None, command_program=None, facts=None, row_join=False):
     block = placed.block if placed is not None else dispatch.regions[0].block
     if placed is not None or "body" in dispatch.attributes:
         left, rhs, scale, relu = _structured_products(dispatch, placed)
@@ -105,8 +105,13 @@ def lower(dispatch, design, symbol, *, placed=None, panel_receipt=None, facts=No
                               source_identity=ir_digest(placed.function), facts=facts,
                               row_join=placed if row_join else None)
         if result is not None:
-            text, receipt = result
+            (text, kernel, module), receipt = result
             panel_receipt.update(receipt)
+            if command_program is not None:
+                external = {arg: index for index, arg in enumerate(block.args)}
+                ports = (external[rhs], *(external[arg] for arg in left),
+                         *range(len(external), len(external) + count))
+                command_program.update(kernel=kernel, module=module, ports=ports)
             return arguments, text
     return arguments, SOURCE.format(symbol=symbol, args=", ".join(args), dim=dim, count=count, m=m, k=k, n=n,
                                     inputs=", ".join(inputs_by_index[arg] for arg in left),

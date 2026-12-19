@@ -151,7 +151,9 @@ def compile_mixed(source, design_path, destination, *, schedule="stream_tiles", 
     if tools.chipyard is None:
         raise ValueError("the mixed Gemmini compiler requires the Gemmini Chipyard header checkout")
 
-    dispatches, routines, fused_dispatches = [], {}, []
+    from merlin.oot.repository import command_scf
+
+    dispatches, routines, fused_dispatches, command_programs = [], {}, [], []
     operand_transposes = {}
     operations = placed_calls if placed_program is not None else ir.entry_function(module).body.block.ops
     for op in list(operations):
@@ -167,8 +169,14 @@ def compile_mixed(source, design_path, destination, *, schedule="stream_tiles", 
         if retained == "rhs" or (placed is None and sum(interface.op_name(child) == interface.MATMUL
                                                        for child in op.regions[0].block.ops) > 1):
             panel_receipt = {} if shared_rhs != "stream" else None
-            arguments, routines[symbol] = shared.lower(op, design, symbol, placed=placed, panel_receipt=panel_receipt,
-                                                       facts=facts, row_join=shared_rhs == "row-joined")
+            command_program = {}
+            arguments, routines[symbol] = shared.lower(
+                op, design, symbol, placed=placed, panel_receipt=panel_receipt, command_program=command_program,
+                facts=facts, row_join=shared_rhs == "row-joined",
+            )
+            if command_program:
+                command_programs.append(command_scf.publish(destination, placed, len(dispatches), symbol,
+                                                            **command_program))
             if placed is None:
                 replace_with_call(module, op, symbol, arguments=arguments)
             path = "shared_rhs"
@@ -302,6 +310,14 @@ def compile_mixed(source, design_path, destination, *, schedule="stream_tiles", 
         proof["device_object_sha256"] = sha256_file(device)
         write_pretty_json(destination / "program-schedule-lowering.json", proof)
         record["program_schedule_lowering"] = "program-schedule-lowering.json"
+        if command_programs:
+            record["program_bindings"] = {str(index): symbol for index, symbol in symbols.items()}
+            record[command_scf.FIELD] = command_programs
+            command_scf.verify_and_write(
+                destination, record, source_text, design, defined=definitions,
+                emitted={"device_source": dispatches_source.name, "device_object": device.name},
+            )
+            record["command_scf_lowering"] = command_scf.FILENAME
     write_pretty_json(destination / "mixed.json", record)
     return record
 

@@ -5,6 +5,7 @@ PYTHONPATH=. python tests/integration/shared_panels.py --design PATH --out PATH
 """
 
 import argparse
+import json
 from pathlib import Path
 
 import numpy as np
@@ -92,6 +93,13 @@ def run(design_path, destination, engine, timeout, facts=None, *, row_join=False
                                   facts=facts if arm in ("epochs", "row-joined") else None)
             routes = [row["path"] for row in mixed["dispatches"]]
             assert routes == [expected_route], routes
+            if arm != "stream":
+                command_artifact = json.loads((native / mixed["command_scf_lowering"]).read_text())
+                dispatch, = command_artifact["dispatches"]
+                assert dispatch["routine"] == mixed["dispatches"][0]["symbol"]
+                assert (native / dispatch["ir"]["path"]).is_file()
+                assert (native / dispatch["plan"]["path"]).is_file()
+                assert command_artifact["emission_artifacts"]["device_source"]["path"] == "dispatches.c"
             if arm == "epochs":
                 phase = mixed["dispatches"][0]["panel_schedule"]
                 assert all(part["proof"]["epoch_mode"] == "pure_phase_batches" for part in phase["parts"])
