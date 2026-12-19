@@ -212,3 +212,17 @@ tile functions, lowers them through ISA and LLVM, and returns the canonical
 host graph to Merlin for assembly. The host retains its original control flow.
 This mode requires materialized results and independent calls. Use the original
 raw tile entry for explicit scratchpad residency between tiles.
+
+
+### Validate a raw tile compilation
+
+Merlin's `oot validate-translation` loads
+[`verification/translation.py`](verification/translation.py) from this
+maintained checkout on the grading host. It checks the placed tensor ports,
+Gemmini tile and ISA IR, the LLVM command sequence, and the register operands
+of the emitted RV64 object. Lean checks the
+[raw DIM16 state model](verification/TileSchedule.lean) and signed arithmetic.
+Provide the matching CIRCT facts, command bindings and pinned LeanMLIR checkout.
+This verifier covers straight-line unscaled signed tile products and admitted
+adjacent weight reuse. The hardware command and fence semantics are premises
+checked independently by runner evidence.
